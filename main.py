@@ -39,6 +39,57 @@ def save_data(data):
         json.dump(data, f, indent=4)
 
 # --- UI COMPONENTS ---
+class LeaderboardPaginator(ui.View):
+    def __init__(self, stats, guild_name):
+        super().__init__(timeout=60)
+        self.stats = stats
+        self.guild_name = guild_name
+        self.current_page = 0
+        self.per_page = 10 # 10 users per page
+
+    def create_embed(self):
+        start = self.current_page * self.per_page
+        end = start + self.per_page
+        page_stats = self.stats[start:end]
+        
+        embed = discord.Embed(
+            title=f"🏆 {self.guild_name} Betting Leaderboard",
+            color=discord.Color.gold(),
+            description="Ranked by total units won/lost."
+        )
+        
+        leaderboard_text = ""
+        for i, user in enumerate(page_stats, start + 1):
+            # Medals for the top 3 spots overall (not just top of the page)
+            medal = "🥇" if i == 1 else "🥈" if i == 2 else "🥉" if i == 3 else f"**#{i}**"
+            
+            pnl_val = user['pnl']
+            pnl_display = f"+{pnl_val}u" if pnl_val > 0 else f"{pnl_val}u"
+            
+            leaderboard_text += f"{medal} **{user['name']}**: `{pnl_display}`\n"
+        
+        embed.add_field(name="Rankings", value=leaderboard_text or "No data for this page.", inline=False)
+        
+        total_pages = (len(self.stats) - 1) // self.per_page + 1
+        embed.set_footer(text=f"Page {self.current_page + 1} of {total_pages}")
+        return embed
+
+    @ui.button(label="⬅️ Previous", style=discord.ButtonStyle.gray)
+    async def previous(self, interaction: discord.Interaction, button: ui.Button):
+        if self.current_page > 0:
+            self.current_page -= 1
+            await interaction.response.edit_message(embed=self.create_embed(), view=self)
+        else:
+            await interaction.response.send_message("First page reached!", ephemeral=True)
+
+    @ui.button(label="Next ➡️", style=discord.ButtonStyle.gray)
+    async def next(self, interaction: discord.Interaction, button: ui.Button):
+        if (self.current_page + 1) * self.per_page < len(self.stats):
+            self.current_page += 1
+            await interaction.response.edit_message(embed=self.create_embed(), view=self)
+        else:
+            await interaction.response.send_message("Last page reached!", ephemeral=True)
+
 class HistoryPaginator(ui.View):
     def __init__(self, bets, user_name):
         super().__init__(timeout=60)
@@ -232,57 +283,34 @@ async def pnl(interaction: discord.Interaction):
     
     await interaction.response.send_message(embed=embed)
 
-class LeaderboardPaginator(ui.View):
-    def __init__(self, stats, guild_name):
-        super().__init__(timeout=60)
-        self.stats = stats
-        self.guild_name = guild_name
-        self.current_page = 0
-        self.per_page = 10 
 
-    def create_embed(self):
-        start = self.current_page * self.per_page
-        end = start + self.per_page
-        page_stats = self.stats[start:end]
-        
-        embed = discord.Embed(
-            title=f"🏆 {self.guild_name} Betting Leaderboard",
-            color=discord.Color.gold(),
-            description="Ranked by total units won/lost."
-        )
-        
-        leaderboard_text = ""
-        for i, user in enumerate(page_stats, start + 1):
-            medal = "🥇" if i == 1 else "🥈" if i == 2 else "🥉" if i == 3 else f"**#{i}**"
+@bot.tree.command(name="leaderboard", description="Show the top profitable bettors in this server")
+async def leaderboard(interaction: discord.Interaction):
+    data = get_data()
+    guild_id = str(interaction.guild.id)
+    server_stats = []
+    
+   
+    for key, user_bets in data.items():
+        if key.startswith(f"{guild_id}_"):
+            total_pnl = round(sum(b["profit"] for b in user_bets), 2)
+            user_name = user_bets[0].get("user_name", "Unknown User")
             
-            pnl_val = user['pnl']
-            pnl_display = f"+{pnl_val}u" if pnl_val > 0 else f"{pnl_val}u"
-            
-            leaderboard_text += f"{medal} **{user['name']}**: `{pnl_display}`\n"
-        
-        embed.add_field(name="Rankings", value=leaderboard_text or "No data for this page.", inline=False)
-        
-        total_pages = (len(self.stats) - 1) // self.per_page + 1
-        embed.set_footer(text=f"Page {self.current_page + 1} of {total_pages}")
-        return embed
+            server_stats.append({
+                "name": user_name,
+                "pnl": total_pnl
+            })
+    
+    if not server_stats:
+        await interaction.response.send_message("No bets recorded in this server yet!", ephemeral=True)
+        return
 
-    @ui.button(label="⬅️ Previous", style=discord.ButtonStyle.gray)
-    async def previous(self, interaction: discord.Interaction, button: ui.Button):
-        if self.current_page > 0:
-            self.current_page -= 1
-            await interaction.response.edit_message(embed=self.create_embed(), view=self)
-        else:
-            await interaction.response.send_message("First page reached!", ephemeral=True)
+   
+    server_stats.sort(key=lambda x: x["pnl"], reverse=True)
 
-    @ui.button(label="Next ➡️", style=discord.ButtonStyle.gray)
-    async def next(self, interaction: discord.Interaction, button: ui.Button):
-        if (self.current_page + 1) * self.per_page < len(self.stats):
-            self.current_page += 1
-            await interaction.response.edit_message(embed=self.create_embed(), view=self)
-        else:
-            await interaction.response.send_message("Last page reached!", ephemeral=True)
-
-
+    
+    view = LeaderboardPaginator(server_stats, interaction.guild.name)
+    await interaction.response.send_message(embed=view.create_embed(), view=view)
 
 @bot.tree.command(name="help", description="List all available commands and how to use them")
 async def help(interaction: discord.Interaction):
@@ -317,10 +345,25 @@ async def help(interaction: discord.Interaction):
         inline=False
     )
 
+    embed.add_field(
+        name="🏆 `/leaderboard`",
+        value="See the top profitable bettors in the server ranked by units.",
+        inline=False
+    )
+
     
     embed.set_footer(text="Tip: You can untrack a bet by removing your reaction!")
 
     await interaction.response.send_message(embed=embed)
+
+
+
+
+
+
+
+
+
 
 
 bot.run(token)

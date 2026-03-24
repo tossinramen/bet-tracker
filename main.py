@@ -220,4 +220,44 @@ async def pnl(interaction: discord.Interaction):
     
     await interaction.response.send_message(embed=embed)
 
+
+@bot.tree.command(name="help", description="List all available commands and how to use them")
+async def help(interaction: discord.Interaction):
+    embed = discord.Embed(
+        title="🎲 Bet Tracker Help Menu",
+        description="Welcome to the Bet Tracker! Here is how to use the available commands:",
+        color=discord.Color.gold()
+    )
+
+   
+    embed.add_field(
+        name="📝 `/bet`",
+        value=(
+            "**How to use:** `/bet match: <team/player> units: <amount> odds: <number>`\n"
+            "*Example:* `/bet match: Warriors ML units: 2.0 odds: 1.95`\n"
+            "After posting, react with ✅ to win or ❌ to loss."
+        ),
+        inline=False
+    )
+
+    
+    embed.add_field(
+        name="💰 `/pnl`",
+        value="Shows your total Profit/Loss and your Win/Loss record in this server.",
+        inline=False
+    )
+
+   
+    embed.add_field(
+        name="📋 `/history`",
+        value="View your full betting history with pagination (Next/Previous pages).",
+        inline=False
+    )
+
+    
+    embed.set_footer(text="Tip: You can untrack a bet by removing your reaction!")
+
+    await interaction.response.send_message(embed=embed)
+
+
 bot.run(token)

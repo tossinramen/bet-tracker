@@ -2,6 +2,7 @@ import discord
 from discord import app_commands 
 from discord.ext import commands
 import os
+import json
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -10,6 +11,8 @@ token = os.getenv('DISCORD_TOKEN')
 intents = discord.Intents.default()
 intents.message_content = True
 intents.members = True
+
+DATA_FILE = "bets.json"
 
 class MyBot(commands.Bot):
     def __init__(self):
@@ -48,9 +51,9 @@ async def history(interaction: discord.Interaction):
         await interaction.response.send_message("You haven't placed any bets in this server yet.", ephemeral=True)
         return
 
-    # Build the history message
+
     history_msg = f"📋 **Bet History for {interaction.user.display_name}:**\n"
-    for i, b in enumerate(user_bets[-10:], 1): # Shows last 10 bets
+    for i, b in enumerate(user_bets[-10:], 1): 
         history_msg += f"{i}. {b['bet']} | {b['units']}u @ {b['odds']}\n"
 
     await interaction.response.send_message(history_msg)

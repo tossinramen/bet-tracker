@@ -173,6 +173,26 @@
             "status": "Pending",
             "profit": 0.0,
             "user_name": "tahjoker"
+        },
+        {
+            "bet_id": "d8107a40",
+            "match": "JDG ML",
+            "units": 1.0,
+            "odds": 2.0,
+            "original_odds": 2.0,
+            "status": "Win",
+            "profit": 1.0,
+            "user_name": "tahjoker"
+        },
+        {
+            "bet_id": "4e3a2e1c",
+            "match": "T1 ML",
+            "units": 1.0,
+            "odds": 3.0,
+            "original_odds": 3.0,
+            "status": "Win",
+            "profit": 2.0,
+            "user_name": "tahjoker"
         }
     ],
     "1485941195128701082_469312558709342208": [

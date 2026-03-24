@@ -258,6 +258,20 @@ async def leaderboard(interaction: discord.Interaction):
     view = LeaderboardPaginator(server_stats, interaction.guild.name)
     await interaction.response.send_message(embed=view.create_embed(), view=view)
 
+@bot.tree.command(name="history", description="Show your full bet history")
+async def history(interaction: discord.Interaction):
+    data = get_data()
+    user_key = f"{interaction.guild.id}_{interaction.user.id}"
+    user_bets = data.get(user_key, [])
+
+    if not user_bets:
+        await interaction.response.send_message("No bets recorded for you in this server.", ephemeral=True)
+        return
+
+    
+    view = HistoryPaginator(user_bets, interaction.user.display_name)
+    await interaction.response.send_message(embed=view.create_embed(), view=view)
+
 @bot.tree.command(name="help", description="List commands")
 async def help(interaction: discord.Interaction):
     embed = discord.Embed(title="🎲 Bet Tracker Help", color=discord.Color.gold())

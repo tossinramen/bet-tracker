@@ -232,6 +232,57 @@ async def pnl(interaction: discord.Interaction):
     
     await interaction.response.send_message(embed=embed)
 
+class LeaderboardPaginator(ui.View):
+    def __init__(self, stats, guild_name):
+        super().__init__(timeout=60)
+        self.stats = stats
+        self.guild_name = guild_name
+        self.current_page = 0
+        self.per_page = 10 
+
+    def create_embed(self):
+        start = self.current_page * self.per_page
+        end = start + self.per_page
+        page_stats = self.stats[start:end]
+        
+        embed = discord.Embed(
+            title=f"🏆 {self.guild_name} Betting Leaderboard",
+            color=discord.Color.gold(),
+            description="Ranked by total units won/lost."
+        )
+        
+        leaderboard_text = ""
+        for i, user in enumerate(page_stats, start + 1):
+            medal = "🥇" if i == 1 else "🥈" if i == 2 else "🥉" if i == 3 else f"**#{i}**"
+            
+            pnl_val = user['pnl']
+            pnl_display = f"+{pnl_val}u" if pnl_val > 0 else f"{pnl_val}u"
+            
+            leaderboard_text += f"{medal} **{user['name']}**: `{pnl_display}`\n"
+        
+        embed.add_field(name="Rankings", value=leaderboard_text or "No data for this page.", inline=False)
+        
+        total_pages = (len(self.stats) - 1) // self.per_page + 1
+        embed.set_footer(text=f"Page {self.current_page + 1} of {total_pages}")
+        return embed
+
+    @ui.button(label="⬅️ Previous", style=discord.ButtonStyle.gray)
+    async def previous(self, interaction: discord.Interaction, button: ui.Button):
+        if self.current_page > 0:
+            self.current_page -= 1
+            await interaction.response.edit_message(embed=self.create_embed(), view=self)
+        else:
+            await interaction.response.send_message("First page reached!", ephemeral=True)
+
+    @ui.button(label="Next ➡️", style=discord.ButtonStyle.gray)
+    async def next(self, interaction: discord.Interaction, button: ui.Button):
+        if (self.current_page + 1) * self.per_page < len(self.stats):
+            self.current_page += 1
+            await interaction.response.edit_message(embed=self.create_embed(), view=self)
+        else:
+            await interaction.response.send_message("Last page reached!", ephemeral=True)
+
+
 
 @bot.tree.command(name="help", description="List all available commands and how to use them")
 async def help(interaction: discord.Interaction):

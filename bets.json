@@ -8,6 +8,51 @@
             "status": "Loss",
             "profit": -1.0,
             "user_name": "tahjoker"
+        },
+        {
+            "bet_id": "5e01d7f2",
+            "match": "G2 ML",
+            "units": 1.0,
+            "odds": 2.0,
+            "status": "Win",
+            "profit": 1.0,
+            "user_name": "tahjoker"
+        },
+        {
+            "bet_id": "221687b3",
+            "match": "KC ML",
+            "units": 2.0,
+            "odds": 1.98,
+            "status": "Win",
+            "profit": 1.96,
+            "user_name": "tahjoker"
+        },
+        {
+            "bet_id": "b067c3b4",
+            "match": "T1 ML",
+            "units": 3.0,
+            "odds": 1.1,
+            "status": "Pending",
+            "profit": 0.0,
+            "user_name": "tahjoker"
+        },
+        {
+            "bet_id": "9d5dd426",
+            "match": "T1 ML",
+            "units": 10.0,
+            "odds": 1.2,
+            "status": "Win",
+            "profit": 2.0,
+            "user_name": "tahjoker"
+        },
+        {
+            "bet_id": "457b5c98",
+            "match": "HLE ML",
+            "units": 5.0,
+            "odds": 1.6,
+            "status": "Win",
+            "profit": 3.0,
+            "user_name": "tahjoker"
         }
     ],
     "1485941195128701082_469312558709342208": [

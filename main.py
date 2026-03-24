@@ -49,9 +49,23 @@ class HistoryPaginator(ui.View):
             # Pick an emoji based on status
             status_emoji = "⏳" if b['status'] == "Pending" else ("✅" if b['status'] == "Win" else "❌")
             
+            # Format the Result string: Add a '+' if profit is positive
+            if b['status'] == "Win":
+                result_str = f"+{b['profit']}u"
+            elif b['status'] == "Loss":
+                result_str = f"{b['profit']}u" # Loss profit is already negative in JSON
+            else:
+                result_str = "0.0u" # Pending
+
             embed.add_field(
                 name=f"Bet #{i} - {status_emoji} {b['status']}", 
-                value=f"**Match:** {b['match']}\n**Result:** {b['profit']}u | **Odds:** {b['odds']}\n**ID:** `{b['bet_id']}`", 
+                value=(
+                    f"**Match:** {b['match']}\n"
+                    f"**Wager:** {b['units']}u\n"
+                    f"**Odds:** {b['odds']}\n"
+                    f"**Result:** {result_str}\n"
+                    f"**ID:** `{b['bet_id']}`"
+                ), 
                 inline=False
             )
         

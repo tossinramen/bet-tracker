@@ -55,16 +55,16 @@ class HistoryPaginator(ui.View):
         embed = discord.Embed(title=f"📋 Bet History: {self.user_name}", color=discord.Color.blue())
         
         for i, b in enumerate(page_bets, start + 1):
-            # Pick an emoji based on status
+           
             status_emoji = "⏳" if b['status'] == "Pending" else ("✅" if b['status'] == "Win" else "❌")
             
-            # Format the Result string: Add a '+' if profit is positive
+            
             if b['status'] == "Win":
                 result_str = f"+{b['profit']}u"
             elif b['status'] == "Loss":
-                result_str = f"{b['profit']}u" # Loss profit is already negative in JSON
+                result_str = f"{b['profit']}u" 
             else:
-                result_str = "0.0u" # Pending
+                result_str = "0.0u" 
 
             embed.add_field(
                 name=f"Bet #{i} - {status_emoji} {b['status']}", 
@@ -139,7 +139,7 @@ async def bet(interaction: discord.Interaction, match: str, units: float, odds: 
         f"**Bettor:** {interaction.user.display_name}\n"
         f"**Match:** {match}\n"
         f"**Wager:** {units}u\n"
-        f"**Odds:** {odds} (Decimal: {decimal_odds})\n" # Show both for clarity
+        f"**Odds:** {odds} (Decimal: {decimal_odds})\n" 
         f"**ID:** `{bet_id}`\n\n"
         f"*React with ✅ for Win or ❌ for Loss*"
     )
@@ -245,7 +245,7 @@ async def help(interaction: discord.Interaction):
     embed.add_field(
         name="📝 `/bet`",
         value=(
-            "**How to use:** `/bet match: <Type in what you're betting> units: <amount> odds: <decimal odds>`\n"
+            "**How to use:** `/bet match: <Type in what you're betting> units: <amount> odds: <decimal/american odds>`\n"
             "*Example:* `/bet match: Warriors ML units: 2.0 odds: 1.95`\n"
             "After posting, react with ✅ to win or ❌ to loss."
         ),

@@ -165,40 +165,41 @@ async def bet(interaction: discord.Interaction, match: str, units: float, odds: 
     guild_id = str(interaction.guild.id)
     user_key = f"{guild_id}_{user_id}"
     bet_id = str(uuid.uuid4())[:8]
-
     decimal_odds = convert_to_decimal(odds)
 
     data = get_data()
-    if user_key not in data:
+    if user_key not in data: 
         data[user_key] = []
     
-    new_bet = {
-        "bet_id": bet_id,
-        "match": match,
-        "units": units,
+    data[user_key].append({
+        "bet_id": bet_id, 
+        "match": match, 
+        "units": units, 
         "odds": decimal_odds, 
         "original_odds": odds, 
         "status": "Pending", 
         "profit": 0.0,
         "user_name": interaction.user.display_name
-    }
-    data[user_key].append(new_bet)
+    })
     save_data(data)
 
-    response_msg = (
-        f"**Bet Tracked!**\n"
-        f"**Bettor:** {interaction.user.display_name}\n"
-        f"**Match:** {match}\n"
-        f"**Wager:** {units}u\n"
-        f"**Odds:** {odds} (Decimal: {decimal_odds})\n" 
-        f"**ID:** `{bet_id}`\n\n"
-        f"*React with ✅ for Win or ❌ for Loss*"
+    
+    embed = discord.Embed(
+        title="Bet Tracked!",
+        color=discord.Color.blue(),
+        timestamp=interaction.created_at
     )
     
-    await interaction.response.send_message(response_msg)
-    msg = await interaction.original_response()
-    await msg.add_reaction("✅")
-    await msg.add_reaction("❌")
+    embed.set_author(name=interaction.user.display_name, icon_url=interaction.user.display_avatar.url)
+    
+    embed.add_field(name="Match", value=f"**{match}**", inline=False)
+    embed.add_field(name="Wager", value=f"`{units}u`", inline=True)
+    embed.add_field(name="Odds", value=f"`{odds}`", inline=True)
+    
+    
+    embed.set_footer(text=f"Status: Pending | ID: {bet_id}")
+
+    await interaction.response.send_message(embed=embed)
 
 @bot.event
 async def on_raw_reaction_add(payload):
@@ -210,26 +211,33 @@ async def on_raw_reaction_add(payload):
 
     channel = bot.get_channel(payload.channel_id) or await bot.fetch_channel(payload.channel_id)
     message = await channel.fetch_message(payload.message_id)
-    
-    if "**ID:** `" in message.content:
-        bet_id = message.content.split("**ID:** `")[1].split("`")[0]
-        user_key = f"{payload.guild_id}_{payload.user_id}"
-        data = get_data()
+
+   
+    if message.embeds and message.embeds[0].footer.text:
+        footer_text = message.embeds[0].footer.text
+        if "ID: " in footer_text:
         
-        if user_key in data:
-            for b in data[user_key]:
-                if b["bet_id"] == bet_id:
-                    if str(payload.emoji) == "✅":
-                        b["status"] = "Win"
-                        b["profit"] = round((b["units"] * b["odds"]) - b["units"], 2)
-                    else:
-                        b["status"] = "Loss"
-                        b["profit"] = -float(b["units"])
-                    
-                    save_data(data)
-                    user_name = payload.member.display_name if payload.member else "User"
-                    await channel.send(f"📊 Bet `{bet_id}` settled as **{b['status']}** for {user_name}!", delete_after=5)
-                    return
+            bet_id = footer_text.split("ID: ")[1]
+            
+            
+            user_key = f"{payload.guild_id}_{payload.user_id}"
+            data = get_data()
+            
+
+            if user_key in data:
+                for b in data[user_key]:
+                    if b["bet_id"] == bet_id:
+                        if str(payload.emoji) == "✅":
+                            b["status"] = "Win"
+                            b["profit"] = round((b["units"] * b["odds"]) - b["units"], 2)
+                        else:
+                            b["status"] = "Loss"
+                            b["profit"] = -float(b["units"])
+                        
+                        save_data(data)
+                        user_name = payload.member.display_name if payload.member else "User"
+                        await channel.send(f"📊 Bet `{bet_id}` settled as **{b['status']}** for {user_name}!", delete_after=5)
+                        return
 
 @bot.event
 async def on_raw_reaction_remove(payload):

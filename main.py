@@ -16,6 +16,15 @@ intents.reactions = True
 DATA_FILE = "bets.json"
 
 # --- DATA HELPERS ---
+def convert_to_decimal(odds_input: float) -> float:
+    if odds_input >= 100:  
+        return round((odds_input / 100) + 1, 2)
+    elif odds_input <= -100:  
+        return round((100 / abs(odds_input)) + 1, 2)
+    else:
+        return round(odds_input, 2) 
+    
+
 def get_data():
     if os.path.exists(DATA_FILE):
         with open(DATA_FILE, "r") as f:
@@ -106,6 +115,8 @@ async def bet(interaction: discord.Interaction, match: str, units: float, odds: 
     user_key = f"{guild_id}_{user_id}"
     bet_id = str(uuid.uuid4())[:8]
 
+    decimal_odds = convert_to_decimal(odds)
+
     data = get_data()
     if user_key not in data:
         data[user_key] = []
@@ -114,7 +125,8 @@ async def bet(interaction: discord.Interaction, match: str, units: float, odds: 
         "bet_id": bet_id,
         "match": match,
         "units": units,
-        "odds": odds,
+        "odds": decimal_odds, 
+        "original_odds": odds, 
         "status": "Pending", 
         "profit": 0.0,
         "user_name": interaction.user.display_name
@@ -126,8 +138,8 @@ async def bet(interaction: discord.Interaction, match: str, units: float, odds: 
         f"**Bet Tracked!**\n"
         f"**Bettor:** {interaction.user.display_name}\n"
         f"**Match:** {match}\n"
-        f"**Units:** {units}\n"
-        f"**Odds:** {odds}\n"
+        f"**Wager:** {units}u\n"
+        f"**Odds:** {odds} (Decimal: {decimal_odds})\n" # Show both for clarity
         f"**ID:** `{bet_id}`\n\n"
         f"*React with ✅ for Win or ❌ for Loss*"
     )
@@ -233,7 +245,7 @@ async def help(interaction: discord.Interaction):
     embed.add_field(
         name="📝 `/bet`",
         value=(
-            "**How to use:** `/bet match: <team/player> units: <amount> odds: <number>`\n"
+            "**How to use:** `/bet match: <Type in what you're betting> units: <amount> odds: <decimal odds>`\n"
             "*Example:* `/bet match: Warriors ML units: 2.0 odds: 1.95`\n"
             "After posting, react with ✅ to win or ❌ to loss."
         ),
@@ -250,7 +262,7 @@ async def help(interaction: discord.Interaction):
    
     embed.add_field(
         name="📋 `/history`",
-        value="View your full betting history with pagination (Next/Previous pages).",
+        value="View your full betting history.",
         inline=False
     )
 

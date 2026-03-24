@@ -177,7 +177,7 @@ async def bet(interaction: discord.Interaction, match: str, units: float, odds: 
     })
     save_data(data)
 
-    # Prepare the local image file
+  
     file = discord.File("spongebob.jfif", filename="spongebob.jfif")
 
     embed = discord.Embed(
@@ -189,12 +189,11 @@ async def bet(interaction: discord.Interaction, match: str, units: float, odds: 
     embed.set_author(name=interaction.user.display_name, icon_url=interaction.user.display_avatar.url)
     embed.set_thumbnail(url="attachment://spongebob.jfif")
 
-    # Match name is now in a black box (backticks)
+
     embed.add_field(name="🏆 EVENT", value=f"`{match}`", inline=False)
     embed.add_field(name="💰 WAGER", value=f"`{units} units`", inline=True)
     embed.add_field(name="📈 ODDS", value=f"`{odds}`", inline=True)
-    
-    # ID is stored in the footer for the bot to read later
+  
     embed.set_footer(text=f"ID: {bet_id} • Status: PENDING")
 
     await interaction.response.send_message(file=file, embed=embed)

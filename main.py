@@ -3,6 +3,7 @@ from discord import app_commands, ui
 from discord.ext import commands
 import os
 import json
+import uuid 
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -11,67 +12,19 @@ token = os.getenv('DISCORD_TOKEN')
 intents = discord.Intents.default()
 intents.message_content = True
 intents.members = True
+intents.reactions = True 
 DATA_FILE = "bets.json"
 
-# Helper function to handle saving
-def save_bet_to_json(user_id, guild_id, bet_text, units, odds):
+
+def get_data():
     if os.path.exists(DATA_FILE):
         with open(DATA_FILE, "r") as f:
-            data = json.load(f)
-    else:
-        data = {}
-    
-    user_key = f"{guild_id}_{user_id}"
-    if user_key not in data:
-        data[user_key] = []
-    
-    data[user_key].append({"bet": bet_text, "units": units, "odds": odds})
-    
+            return json.load(f)
+    return {}
+
+def save_data(data):
     with open(DATA_FILE, "w") as f:
         json.dump(data, f, indent=4)
-
-# Pagination View Class
-class HistoryPaginator(ui.View):
-    def __init__(self, bets, user_name):
-        super().__init__(timeout=60)
-        self.bets = bets
-        self.user_name = user_name
-        self.current_page = 0
-        self.per_page = 5 # Number of bets per page
-
-    def create_embed(self):
-        start = self.current_page * self.per_page
-        end = start + self.per_page
-        page_bets = self.bets[start:end]
-        
-        embed = discord.Embed(title=f"📋 Bet History: {self.user_name}", color=discord.Color.blue())
-        
-        for i, b in enumerate(page_bets, start + 1):
-            embed.add_field(
-                name=f"Bet #{i}", 
-                value=f"**Match:** {b['bet']}\n**Units:** {b['units']}u\n**Odds:** {b['odds']}", 
-                inline=False
-            )
-        
-        total_pages = (len(self.bets) - 1) // self.per_page + 1
-        embed.set_footer(text=f"Page {self.current_page + 1} of {total_pages}")
-        return embed
-
-    @ui.button(label="Previous", style=discord.ButtonStyle.gray)
-    async def previous(self, interaction: discord.Interaction, button: ui.Button):
-        if self.current_page > 0:
-            self.current_page -= 1
-            await interaction.response.edit_message(embed=self.create_embed(), view=self)
-        else:
-            await interaction.response.send_message("You're on the first page!", ephemeral=True)
-
-    @ui.button(label="Next", style=discord.ButtonStyle.gray)
-    async def next(self, interaction: discord.Interaction, button: ui.Button):
-        if (self.current_page + 1) * self.per_page < len(self.bets):
-            self.current_page += 1
-            await interaction.response.edit_message(embed=self.create_embed(), view=self)
-        else:
-            await interaction.response.send_message("You're on the last page!", ephemeral=True)
 
 class MyBot(commands.Bot):
     def __init__(self):
@@ -83,28 +36,94 @@ class MyBot(commands.Bot):
 bot = MyBot()
 
 @bot.tree.command(name="bet", description="Track a new bet")
-async def bet(interaction: discord.Interaction, bet: str, units: float, odds: str):
-    save_bet_to_json(interaction.user.id, interaction.guild.id, bet, units, odds)
-    response_msg = f"✅ **Bet Tracked for {interaction.user.display_name}!**\n**Match:** {bet}\n**Units:** {units}\n**Odds:** {odds}"
-    await interaction.response.send_message(response_msg)
+async def bet(interaction: discord.Interaction, match: str, units: float, odds: float):
+    user_id = str(interaction.user.id)
+    guild_id = str(interaction.guild.id)
+    user_key = f"{guild_id}_{user_id}"
+    
+   
+    bet_id = str(uuid.uuid4())[:8]
 
-@bot.tree.command(name="history", description="Show your full bet history")
-async def history(interaction: discord.Interaction):
-    if not os.path.exists(DATA_FILE):
-        await interaction.response.send_message("No bets found.", ephemeral=True)
+    data = get_data()
+    if user_key not in data:
+        data[user_key] = []
+    
+    new_bet = {
+        "bet_id": bet_id,
+        "match": match,
+        "units": units,
+        "odds": odds,
+        "status": "Pending", 
+        "profit": 0.0
+    }
+    data[user_key].append(new_bet)
+    save_data(data)
+
+    response_msg = (
+        f"✅ **Bet Tracked!**\n"
+        f"**Bettor:** {interaction.user.display_name}\n"
+        f"**Match:** {match}\n"
+        f"**Units:** {units}\n"
+        f"**Odds:** {odds}\n"
+        f"**ID:** `{bet_id}`\n\n"
+        f"*React with ✅ for Win or ❌ for Loss*"
+    )
+    
+    await interaction.response.send_message(response_msg)
+   
+    msg = await interaction.original_response()
+    await msg.add_reaction("✅")
+    await msg.add_reaction("❌")
+
+@bot.event
+async def on_raw_reaction_add(payload):
+  
+    if payload.user_id == bot.user.id:
         return
 
-    with open(DATA_FILE, "r") as f:
-        data = json.load(f)
+    if str(payload.emoji) not in ["✅", "❌"]:
+        return
 
+    channel = bot.get_channel(payload.channel_id)
+    message = await channel.fetch_message(payload.message_id)
+    
+    
+    if "ID:" in message.content:
+        bet_id = message.content.split("ID: `")[1].split("`")[0]
+        user_key = f"{payload.guild_id}_{payload.user_id}"
+        
+        data = get_data()
+        if user_key in data:
+            for b in data[user_key]:
+                if b["bet_id"] == bet_id:
+                    if str(payload.emoji) == "✅":
+                        b["status"] = "Win"
+                        b["profit"] = (b["units"] * b["odds"]) - b["units"]
+                    else:
+                        b["status"] = "Loss"
+                        b["profit"] = -b["units"]
+                    
+                    save_data(data)
+                    await channel.send(f"📊 Bet `{bet_id}` settled as **{b['status']}** for {payload.member.display_name}! (Profit: {b['profit']:.2f}u)")
+                    break
+
+@bot.tree.command(name="pnl", description="Show your total Profit/Loss")
+async def pnl(interaction: discord.Interaction):
+    data = get_data()
     user_key = f"{interaction.guild.id}_{interaction.user.id}"
     user_bets = data.get(user_key, [])
+    
+    total_pnl = sum(b["profit"] for b in user_bets)
+    wins = len([b for b in user_bets if b["status"] == "Win"])
+    losses = len([b for b in user_bets if b["status"] == "Loss"])
+    
+    color = discord.Color.green() if total_pnl >= 0 else discord.Color.red()
+    embed = discord.Embed(title=f"💰 PnL Report: {interaction.user.display_name}", color=color)
+    embed.add_field(name="Total Profit/Loss", value=f"**{total_pnl:.2f} units**", inline=False)
+    embed.add_field(name="Record", value=f"{wins}W - {losses}L", inline=True)
+    
+    await interaction.response.send_message(embed=embed)
 
-    if not user_bets:
-        await interaction.response.send_message("No bets recorded for you.", ephemeral=True)
-        return
 
-    view = HistoryPaginator(user_bets, interaction.user.display_name)
-    await interaction.response.send_message(embed=view.create_embed(), view=view)
 
 bot.run(token)

@@ -1,0 +1,20 @@
+{
+    "1485941195128701082_213114196060143618": [
+        {
+            "bet_id": "2532402c",
+            "match": "Lakers",
+            "units": 2.0,
+            "odds": 1.98,
+            "status": "Win",
+            "profit": 1.96
+        },
+        {
+            "bet_id": "9c7b3226",
+            "match": "Warriors ML",
+            "units": 1.0,
+            "odds": 1.75,
+            "status": "Loss",
+            "profit": -1.0
+        }
+    ]
+}

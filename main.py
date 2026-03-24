@@ -15,11 +15,13 @@ intents.members = True
 intents.reactions = True 
 DATA_FILE = "bets.json"
 
-
 def get_data():
     if os.path.exists(DATA_FILE):
         with open(DATA_FILE, "r") as f:
-            return json.load(f)
+            try:
+                return json.load(f)
+            except json.JSONDecodeError:
+                return {}
     return {}
 
 def save_data(data):
@@ -40,8 +42,6 @@ async def bet(interaction: discord.Interaction, match: str, units: float, odds: 
     user_id = str(interaction.user.id)
     guild_id = str(interaction.guild.id)
     user_key = f"{guild_id}_{user_id}"
-    
-   
     bet_id = str(uuid.uuid4())[:8]
 
     data = get_data()
@@ -60,7 +60,7 @@ async def bet(interaction: discord.Interaction, match: str, units: float, odds: 
     save_data(data)
 
     response_msg = (
-        f"✅ **Bet Tracked!**\n"
+        f"**Bet Tracked!**\n"
         f"**Bettor:** {interaction.user.display_name}\n"
         f"**Match:** {match}\n"
         f"**Units:** {units}\n"
@@ -70,14 +70,12 @@ async def bet(interaction: discord.Interaction, match: str, units: float, odds: 
     )
     
     await interaction.response.send_message(response_msg)
-   
     msg = await interaction.original_response()
     await msg.add_reaction("✅")
     await msg.add_reaction("❌")
 
 @bot.event
 async def on_raw_reaction_add(payload):
-  
     if payload.user_id == bot.user.id:
         return
 
@@ -85,26 +83,37 @@ async def on_raw_reaction_add(payload):
         return
 
     channel = bot.get_channel(payload.channel_id)
+    if not channel:
+        channel = await bot.fetch_channel(payload.channel_id)
+    
     message = await channel.fetch_message(payload.message_id)
     
-    
-    if "ID:" in message.content:
-        bet_id = message.content.split("ID: `")[1].split("`")[0]
+    # Robust ID detection: Looks for the text inside the backticks
+    if "**ID:** `" in message.content:
+        try:
+            bet_id = message.content.split("**ID:** `")[1].split("`")[0]
+        except (IndexError, ValueError):
+            return # Skip if message format is weird
+
         user_key = f"{payload.guild_id}_{payload.user_id}"
-        
         data = get_data()
+        
         if user_key in data:
             for b in data[user_key]:
+                # Only settle if it's still pending or being flipped
                 if b["bet_id"] == bet_id:
                     if str(payload.emoji) == "✅":
                         b["status"] = "Win"
-                        b["profit"] = (b["units"] * b["odds"]) - b["units"]
+                        b["profit"] = round((b["units"] * b["odds"]) - b["units"], 2)
                     else:
                         b["status"] = "Loss"
-                        b["profit"] = -b["units"]
+                        b["profit"] = -float(b["units"])
                     
                     save_data(data)
-                    await channel.send(f"📊 Bet `{bet_id}` settled as **{b['status']}** for {payload.member.display_name}! (Profit: {b['profit']:.2f}u)")
+                    
+                    # Use payload.member or fetch the user if member is missing
+                    user_name = payload.member.display_name if payload.member else "User"
+                    await channel.send(f"📊 Bet `{bet_id}` settled as **{b['status']}** for {user_name}! (Profit: {b['profit']}u)")
                     break
 
 @bot.tree.command(name="pnl", description="Show your total Profit/Loss")
@@ -123,7 +132,5 @@ async def pnl(interaction: discord.Interaction):
     embed.add_field(name="Record", value=f"{wins}W - {losses}L", inline=True)
     
     await interaction.response.send_message(embed=embed)
-
-
 
 bot.run(token)

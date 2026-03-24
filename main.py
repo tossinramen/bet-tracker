@@ -168,76 +168,63 @@ async def bet(interaction: discord.Interaction, match: str, units: float, odds: 
     decimal_odds = convert_to_decimal(odds)
 
     data = get_data()
-    if user_key not in data: 
-        data[user_key] = []
+    if user_key not in data: data[user_key] = []
     
     data[user_key].append({
-        "bet_id": bet_id, 
-        "match": match, 
-        "units": units, 
-        "odds": decimal_odds, 
-        "original_odds": odds, 
-        "status": "Pending", 
-        "profit": 0.0,
+        "bet_id": bet_id, "match": match, "units": units, "odds": decimal_odds, 
+        "original_odds": odds, "status": "Pending", "profit": 0.0,
         "user_name": interaction.user.display_name
     })
     save_data(data)
 
-    
+    # Prepare the local image file
+    file = discord.File("spongebob.jfif", filename="spongebob.jfif")
+
     embed = discord.Embed(
-        title="Bet Tracked!",
-        color=discord.Color.blue(),
+        title="🎫 NEW BET SLIP",
+        color=0x000000, 
         timestamp=interaction.created_at
     )
     
     embed.set_author(name=interaction.user.display_name, icon_url=interaction.user.display_avatar.url)
-    
-    embed.add_field(name="Match", value=f"**{match}**", inline=False)
-    embed.add_field(name="Wager", value=f"`{units}u`", inline=True)
-    embed.add_field(name="Odds", value=f"`{odds}`", inline=True)
-    
-    
-    embed.set_footer(text=f"Status: Pending | ID: {bet_id}")
+    embed.set_thumbnail(url="attachment://spongebob.jfif")
 
-    await interaction.response.send_message(embed=embed)
+    # Match name is now in a black box (backticks)
+    embed.add_field(name="🏆 EVENT", value=f"`{match}`", inline=False)
+    embed.add_field(name="💰 WAGER", value=f"`{units} units`", inline=True)
+    embed.add_field(name="📈 ODDS", value=f"`{odds}`", inline=True)
+    
+    # ID is stored in the footer for the bot to read later
+    embed.set_footer(text=f"ID: {bet_id} • Status: PENDING")
+
+    await interaction.response.send_message(file=file, embed=embed)
 
 @bot.event
-async def on_raw_reaction_add(payload):
+async def on_raw_reaction_remove(payload):
     if payload.user_id == bot.user.id:
-        return
-
-    if str(payload.emoji) not in ["✅", "❌"]:
         return
 
     channel = bot.get_channel(payload.channel_id) or await bot.fetch_channel(payload.channel_id)
     message = await channel.fetch_message(payload.message_id)
 
-   
+    # Check the embed footer for the Bet ID
     if message.embeds and message.embeds[0].footer.text:
         footer_text = message.embeds[0].footer.text
         if "ID: " in footer_text:
-        
-            bet_id = footer_text.split("ID: ")[1]
-            
+            # Extract ID from "ID: 12345abc • Status: PENDING"
+            bet_id = footer_text.split("ID: ")[1].split(" •")[0]
             
             user_key = f"{payload.guild_id}_{payload.user_id}"
             data = get_data()
-            
 
             if user_key in data:
                 for b in data[user_key]:
                     if b["bet_id"] == bet_id:
-                        if str(payload.emoji) == "✅":
-                            b["status"] = "Win"
-                            b["profit"] = round((b["units"] * b["odds"]) - b["units"], 2)
-                        else:
-                            b["status"] = "Loss"
-                            b["profit"] = -float(b["units"])
-                        
+                        b["status"] = "Pending"
+                        b["profit"] = 0.0
                         save_data(data)
-                        user_name = payload.member.display_name if payload.member else "User"
-                        await channel.send(f"📊 Bet `{bet_id}` settled as **{b['status']}** for {user_name}!", delete_after=5)
-                        return
+                        await channel.send(f"🔄 Bet `{bet_id}` set back to **Pending**.", delete_after=5)
+                        break
 
 @bot.event
 async def on_raw_reaction_remove(payload):

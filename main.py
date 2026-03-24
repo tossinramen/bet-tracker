@@ -15,6 +15,7 @@ intents.members = True
 intents.reactions = True 
 DATA_FILE = "bets.json"
 
+# --- DATA HELPERS ---
 def get_data():
     if os.path.exists(DATA_FILE):
         with open(DATA_FILE, "r") as f:
@@ -28,6 +29,53 @@ def save_data(data):
     with open(DATA_FILE, "w") as f:
         json.dump(data, f, indent=4)
 
+# --- UI COMPONENTS ---
+class HistoryPaginator(ui.View):
+    def __init__(self, bets, user_name):
+        super().__init__(timeout=60)
+        self.bets = bets
+        self.user_name = user_name
+        self.current_page = 0
+        self.per_page = 5
+
+    def create_embed(self):
+        start = self.current_page * self.per_page
+        end = start + self.per_page
+        page_bets = self.bets[start:end]
+        
+        embed = discord.Embed(title=f"📋 Bet History: {self.user_name}", color=discord.Color.blue())
+        
+        for i, b in enumerate(page_bets, start + 1):
+            # Pick an emoji based on status
+            status_emoji = "⏳" if b['status'] == "Pending" else ("✅" if b['status'] == "Win" else "❌")
+            
+            embed.add_field(
+                name=f"Bet #{i} - {status_emoji} {b['status']}", 
+                value=f"**Match:** {b['match']}\n**Result:** {b['profit']}u | **Odds:** {b['odds']}\n**ID:** `{b['bet_id']}`", 
+                inline=False
+            )
+        
+        total_pages = (len(self.bets) - 1) // self.per_page + 1
+        embed.set_footer(text=f"Page {self.current_page + 1} of {total_pages}")
+        return embed
+
+    @ui.button(label="⬅️ Previous", style=discord.ButtonStyle.gray)
+    async def previous(self, interaction: discord.Interaction, button: ui.Button):
+        if self.current_page > 0:
+            self.current_page -= 1
+            await interaction.response.edit_message(embed=self.create_embed(), view=self)
+        else:
+            await interaction.response.send_message("You're on the first page!", ephemeral=True)
+
+    @ui.button(label="Next ➡️", style=discord.ButtonStyle.gray)
+    async def next(self, interaction: discord.Interaction, button: ui.Button):
+        if (self.current_page + 1) * self.per_page < len(self.bets):
+            self.current_page += 1
+            await interaction.response.edit_message(embed=self.create_embed(), view=self)
+        else:
+            await interaction.response.send_message("You're on the last page!", ephemeral=True)
+
+# --- BOT SETUP ---
 class MyBot(commands.Bot):
     def __init__(self):
         super().__init__(command_prefix="/", intents=intents)
@@ -55,7 +103,7 @@ async def bet(interaction: discord.Interaction, match: str, units: float, odds: 
         "odds": odds,
         "status": "Pending", 
         "profit": 0.0,
-        "user_name": interaction.user.display_name # Storing name for security check
+        "user_name": interaction.user.display_name
     }
     data[user_key].append(new_bet)
     save_data(data)
@@ -88,48 +136,12 @@ async def on_raw_reaction_add(payload):
     
     if "**ID:** `" in message.content:
         bet_id = message.content.split("**ID:** `")[1].split("`")[0]
-        
-        # SECURITY: Only let the person named as Bettor settle it
-        if f"Bettor: {payload.member.display_name}" not in message.content:
-            return 
-
         user_key = f"{payload.guild_id}_{payload.user_id}"
         data = get_data()
         
         if user_key in data:
             for b in data[user_key]:
                 if b["bet_id"] == bet_id:
-                    if str(payload.emoji) == "✅":
-                        b["status"] = "Win"
-                        b["profit"] = round((b["units"] * b["odds"]) - b["units"], 2)
-                    else:
-                        b["status"] = "Loss"
-                        b["profit"] = -float(b["units"])
-                    
-                    save_data(data)
-                    await channel.send(f"📊 Bet `{bet_id}` settled as **{b['status']}** for {payload.member.display_name}!", delete_after=5)
-                    break
-
-@bot.event
-async def on_raw_reaction_add(payload):
-    if payload.user_id == bot.user.id:
-        return
-
-    if str(payload.emoji) not in ["✅", "❌"]:
-        return
-
-    channel = bot.get_channel(payload.channel_id) or await bot.fetch_channel(payload.channel_id)
-    message = await channel.fetch_message(payload.message_id)
-    
-    if "**ID:** `" in message.content:
-        bet_id = message.content.split("**ID:** `")[1].split("`")[0]
-        user_key = f"{payload.guild_id}_{payload.user_id}"
-        data = get_data()
-        
-        if user_key in data:
-            for b in data[user_key]:
-                if b["bet_id"] == bet_id:
-                    # Found the bet and confirmed it belongs to this user ID
                     if str(payload.emoji) == "✅":
                         b["status"] = "Win"
                         b["profit"] = round((b["units"] * b["odds"]) - b["units"], 2)
@@ -140,7 +152,7 @@ async def on_raw_reaction_add(payload):
                     save_data(data)
                     user_name = payload.member.display_name if payload.member else "User"
                     await channel.send(f"📊 Bet `{bet_id}` settled as **{b['status']}** for {user_name}!", delete_after=5)
-                    return # Exit after finding and updating
+                    return
 
 @bot.event
 async def on_raw_reaction_remove(payload):
@@ -161,9 +173,21 @@ async def on_raw_reaction_remove(payload):
                     b["status"] = "Pending"
                     b["profit"] = 0.0
                     save_data(data)
-                    # We don't have payload.member on removal, so we just send the ID
                     await channel.send(f"🔄 Bet `{bet_id}` set back to **Pending**.", delete_after=5)
                     break
+
+@bot.tree.command(name="history", description="Show your full bet history")
+async def history(interaction: discord.Interaction):
+    data = get_data()
+    user_key = f"{interaction.guild.id}_{interaction.user.id}"
+    user_bets = data.get(user_key, [])
+
+    if not user_bets:
+        await interaction.response.send_message("No bets recorded for you in this server.", ephemeral=True)
+        return
+
+    view = HistoryPaginator(user_bets, interaction.user.display_name)
+    await interaction.response.send_message(embed=view.create_embed(), view=view)
 
 @bot.tree.command(name="pnl", description="Show your total Profit/Loss")
 async def pnl(interaction: discord.Interaction):

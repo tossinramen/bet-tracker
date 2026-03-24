@@ -1,20 +1,13 @@
 {
     "1485941195128701082_213114196060143618": [
         {
-            "bet_id": "2532402c",
-            "match": "Lakers",
-            "units": 2.0,
-            "odds": 1.98,
-            "status": "Win",
-            "profit": 1.96
-        },
-        {
-            "bet_id": "9c7b3226",
+            "bet_id": "2553fb74",
             "match": "Warriors ML",
             "units": 1.0,
-            "odds": 1.75,
+            "odds": 1.97,
             "status": "Loss",
-            "profit": -1.0
+            "profit": -1.0,
+            "user_name": "tahjoker"
         }
     ]
 }

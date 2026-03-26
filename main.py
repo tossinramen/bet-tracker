@@ -19,10 +19,10 @@ intents.reactions = True
 DATA_FILE = "bets.json"
 
 SPORTS_LIST = [
-    "LCS", "LEC", "LPL", "LCK", "APAC", "CBLOL", "League Int",
-    "Basketball",
-    "CS2", "Val", "Dota", "Tennis", "MMA", 
-    "Cricket", "Baseball", "Soccer", "Hockey"
+    "League", "Basketball", "CS2", "Val", "Dota", "Tennis", "MMA", 
+    "Cricket", "Baseball", "Soccer", "Hockey", "Kalshi/Poly Trades", 
+    "COD", "Table Tennis", "Badminton", "Volleyball", "Rugby", 
+    "Boxing", "Darts", "Snooker", "Electronic Sports", "Mixed Parlay"
 ]
 
 # --- DATA HELPERS ---
@@ -208,17 +208,20 @@ async def bet(interaction: discord.Interaction, sport: Choice[str], pick: str, u
     })
     save_data(data)
 
-    file = discord.File("gdenimg.jpg", filename="gdenimg.jpg")
-    embed = discord.Embed(color=discord.Color.red(), timestamp=interaction.created_at)
-    embed.set_author(name=f"{interaction.user.display_name}'s {sport.value} Bet", icon_url=interaction.user.display_avatar.url)
-    embed.set_thumbnail(url="attachment://gdenimg.jpg")
 
-    embed.add_field(name="🏆 EVENT", value=f"`{pick}`", inline=True)
-    embed.add_field(name="💰 WAGER", value=f"`{units}u`", inline=True)
-    embed.add_field(name="📈 ODDS", value=f"`{display_odds}`", inline=True)
-    embed.set_footer(text=f"ID: {bet_id}")
+    embed = discord.Embed(
+        color=discord.Color.red(),
+    
+        description=f"**{pick}** •  `{units}u`  •  `{display_odds}`"
+    )
+    
+    embed.set_author(
+        name=f"{interaction.user.display_name}'s {sport.value} Bet", 
+        icon_url=interaction.user.display_avatar.url
+    )
+    embed.set_footer(text=f"ID: {bet_id} • {interaction.created_at.strftime('%I:%M %p')}")
 
-    await interaction.followup.send(file=file, embed=embed)
+    await interaction.followup.send(embed=embed)
 
 @bot.event
 async def on_raw_reaction_add(payload):
@@ -231,15 +234,15 @@ async def on_raw_reaction_add(payload):
     message = await channel.fetch_message(payload.message_id)
 
     if message.embeds and message.embeds[0].footer.text:
-        footer_text = message.embeds[0].footer.text
-        if "ID: " in footer_text:
-            bet_id = footer_text.split("ID: ")[1].strip()
+        footer = message.embeds[0].footer.text
+        if "ID: " in footer:
+            
+            bet_id = footer.split("ID: ")[1][:8].strip()
             
             data = get_data()
             target_user_key = None
             found_bet = None
 
-           
             guild_prefix = f"{payload.guild_id}_"
             for key in data:
                 if key.startswith(guild_prefix):
@@ -251,21 +254,14 @@ async def on_raw_reaction_add(payload):
             
             if not found_bet: return
 
-          
             is_owner = str(payload.user_id) in target_user_key
-            
-            
             is_admin = payload.member.guild_permissions.administrator
-            
-           
-            staff_role_names = ['mod', 'moderator', 'staff', 'admin']
-            has_mod_role = any(role.name.lower() in staff_role_names for role in payload.member.roles)
+            staff_roles = ['mod', 'moderator', 'staff', 'admin']
+            has_mod_role = any(role.name.lower() in staff_roles for role in payload.member.roles)
 
-       
             if not (is_owner or is_admin or has_mod_role):
                 return 
 
-           
             if emoji == "💩":
                 data[target_user_key] = [b for b in data[target_user_key] if b["bet_id"] != bet_id]
                 if not data[target_user_key]: del data[target_user_key]
@@ -282,7 +278,6 @@ async def on_raw_reaction_add(payload):
             
             save_data(data)
             await channel.send(f"📊 Bet `{bet_id}` settled as **{found_bet['status']}** by {payload.member.display_name}!", delete_after=5)
-
 @bot.event
 async def on_raw_reaction_remove(payload):
     if payload.user_id == bot.user.id: return
@@ -292,7 +287,9 @@ async def on_raw_reaction_remove(payload):
     if message.embeds and message.embeds[0].footer.text:
         footer_text = message.embeds[0].footer.text
         if "ID: " in footer_text:
-            bet_id = footer_text.split("ID: ")[1].strip()
+            # FIX: Grab only the first 8 characters of the ID, ignoring the bullet and timestamp
+            bet_id = footer_text.split("ID: ")[1][:8].strip()
+            
             user_key = f"{payload.guild_id}_{payload.user_id}"
             data = get_data()
 
@@ -338,13 +335,13 @@ class LeaderboardView(ui.View):
         for key, user_bets in self.all_data.items():
             if not key.startswith(f"{self.guild_id}_"): continue
             
-            
+            # Filter bets by timeframe
             filtered_bets = []
             for b in user_bets:
                 if self.timeframe == "All-Time":
                     filtered_bets.append(b)
                 else:
-                   
+                    # Parse timestamp (handle old bets without timestamps as 'All-Time' only)
                     if "timestamp" not in b: continue
                     ts = datetime.datetime.fromisoformat(b["timestamp"])
                     days_diff = (now - ts).days
@@ -355,7 +352,7 @@ class LeaderboardView(ui.View):
 
             if not filtered_bets: continue
 
-            
+            # Calculate stats for the filtered period
             total_pnl = round(sum(float(b["profit"]) for b in filtered_bets), 2)
             wins = len([b for b in filtered_bets if b.get("status") == "Win"])
             losses = len([b for b in filtered_bets if b.get("status") == "Loss"])
@@ -466,141 +463,120 @@ async def history(interaction: discord.Interaction, user: discord.Member = None,
     msg = await interaction.followup.send(embed=view.create_embed(), view=view)
     view.message = msg
 
-@bot.tree.command(name="removebet", description="Delete a bet. Staff can delete anyone's bet.")
-async def removebet(interaction: discord.Interaction, bet_id: str, user: discord.Member = None):
-   
-    target_user = user or interaction.user
-    
+@bot.tree.command(name="removebet", description="Delete a bet. Admins/Staff or the original bettor can delete.")
+async def removebet(interaction: discord.Interaction, bet_id: str):
+    data = get_data()
+    target_user_key = None
+    found_bet = None
+
     is_admin = interaction.user.guild_permissions.administrator
     staff_roles = ['mod', 'moderator', 'staff', 'admin']
     is_staff = any(role.name.lower() in staff_roles for role in interaction.user.roles)
 
-    if target_user != interaction.user and not (is_admin or is_staff):
-        return await interaction.response.send_message("❌ You don't have permission to remove someone else's bet.", ephemeral=True)
+    # Search the whole server for the ID so you don't have to tag the user
+    guild_prefix = f"{interaction.guild.id}_"
+    for key, bets in data.items():
+        if key.startswith(guild_prefix):
+            found_bet = next((b for b in bets if b['bet_id'] == bet_id), None)
+            if found_bet:
+                target_user_key = key
+                break
 
-    user_key = f"{interaction.guild.id}_{target_user.id}"
-    data = get_data()
-    
-    if user_key not in data:
-        return await interaction.response.send_message("No history found for this user.", ephemeral=True)
-    
-    original_list = data[user_key]
-    new_list = [b for b in original_list if b['bet_id'] != bet_id]
-    
-    if len(original_list) == len(new_list):
-        return await interaction.response.send_message(f"Could not find bet ID `{bet_id}` for this user.", ephemeral=True)
-  
-    data[user_key] = new_list
-    if not data[user_key]: del data[user_key]
+    if not found_bet:
+        return await interaction.response.send_message(f"❌ Could not find bet ID `{bet_id}`.", ephemeral=True)
+
+    bet_owner_id = target_user_key.split("_")[1]
+    if not (str(interaction.user.id) == bet_owner_id or is_admin or is_staff):
+        return await interaction.response.send_message("❌ No permission.", ephemeral=True)
+
+    data[target_user_key] = [b for b in data[target_user_key] if b['bet_id'] != bet_id]
+    if not data[target_user_key]: del data[target_user_key]
     save_data(data)
+    await interaction.response.send_message(f"✅ Bet `{bet_id}` removed.", ephemeral=True)
     
-    await interaction.response.send_message(f"✅ Bet `{bet_id}` has been removed.", ephemeral=True)
-
-@bot.tree.command(name="editbet", description="Edit a bet's details. Staff can edit anyone's bet.")
-@app_commands.describe(sport="The corrected sport/league for this bet", user="Optional: Tag a user if you are staff editing their bet")
+@bot.tree.command(name="editbet", description="Edit a bet. Deletes old slip and creates a new one.")
+@app_commands.describe(bet_id="The ID of the bet to change", sport="Corrected sport", user="Staff only: Tag the user")
 @app_commands.choices(sport=[Choice(name=s, value=s) for s in SPORTS_LIST])
 async def editbet(interaction: discord.Interaction, bet_id: str, sport: Choice[str], new_pick: str, new_units: Range[float, 0, 10], new_odds: float, user: discord.Member = None):
+    await interaction.response.defer(ephemeral=True) 
     
-    target_user = user or interaction.user
-    
+    data = get_data()
+    guild_prefix = f"{interaction.guild.id}_"
+    target_user_key = None
+    old_bet_data = None
+
    
+    for key, bets in data.items():
+        if key.startswith(guild_prefix):
+            found = next((b for b in bets if b['bet_id'] == bet_id), None)
+            if found:
+                target_user_key = key
+                old_bet_data = found
+                break
+
+    if not old_bet_data:
+        return await interaction.followup.send(f"❌ Bet ID `{bet_id}` not found.", ephemeral=True)
+
+
     is_admin = interaction.user.guild_permissions.administrator
-    staff_roles = ['mod', 'moderator', 'staff', 'admin']
-    is_staff = any(role.name.lower() in staff_roles for role in interaction.user.roles)
+    is_staff = any(r.name.lower() in ['mod', 'staff', 'admin'] for r in interaction.user.roles)
+    is_owner = str(interaction.user.id) in target_user_key
 
-    if target_user != interaction.user and not (is_admin or is_staff):
-        return await interaction.response.send_message("❌ You don't have permission to edit someone else's bet.", ephemeral=True)
+    if not (is_owner or is_admin or is_staff):
+        return await interaction.followup.send("❌ You don't have permission to edit this bet.", ephemeral=True)
 
-    user_key = f"{interaction.guild.id}_{target_user.id}"
-    data = get_data()
+    data[target_user_key] = [b for b in data[target_user_key] if b['bet_id'] != bet_id]
     
-   
-    user_bets = data.get(user_key, [])
-    bet_to_update = next((b for b in user_bets if b['bet_id'] == bet_id), None)
-            
-    if not bet_to_update:
-        return await interaction.response.send_message(f"Bet ID `{bet_id}` not found for {target_user.display_name}.", ephemeral=True)
-
-    
-    bet_to_update["sport"] = sport.value 
-    bet_to_update["pick"] = new_pick
-    bet_to_update["units"] = new_units
-    bet_to_update["original_odds"] = new_odds
-    bet_to_update["odds"] = convert_to_decimal(new_odds)
-    
-   
-    bet_to_update["status"] = "Pending"
-    bet_to_update["profit"] = 0.0
-    
-    save_data(data)
-    
-   
+ 
+    new_bet_id = str(uuid.uuid4())[:8]
+    decimal_odds = convert_to_decimal(new_odds)
     display_odds = format_odds(new_odds)
-    file = discord.File("gdenimg.jpg", filename="gdenimg.jpg")
-    
-    embed = discord.Embed(
-        color=discord.Color.blue(), 
-        timestamp=interaction.created_at
-    )
     
    
-    embed.set_author(name=f"{target_user.display_name}'s Updated {sport.value} Bet", icon_url=target_user.display_avatar.url)
-    embed.set_thumbnail(url="attachment://gdenimg.jpg")
+ 
+    owner_id = int(target_user_key.split("_")[1])
+    owner_member = interaction.guild.get_member(owner_id) or await interaction.guild.fetch_member(owner_id)
 
-    embed.add_field(name="🏆 EVENT", value=f"`{new_pick}`", inline=True)
-    embed.add_field(name="💰 WAGER", value=f"`{new_units}u`", inline=True)
-    embed.add_field(name="📈 ODDS", value=f"`{display_odds}`", inline=True)
+    new_bet = {
+        "bet_id": new_bet_id, 
+        "sport": sport.value, 
+        "pick": new_pick, 
+        "units": new_units, 
+        "odds": decimal_odds, 
+        "original_odds": new_odds, 
+        "status": "Pending", 
+        "profit": 0.0, 
+        "user_name": owner_member.display_name, 
+        "timestamp": datetime.datetime.now().isoformat()
+    }
     
-    embed.set_footer(text=f"ID: {bet_id} • Updated by {interaction.user.display_name}")
-
-    await interaction.response.send_message(content=f"✅ Bet `{bet_id}` updated!", file=file, embed=embed)
-
-async def editbet(interaction: discord.Interaction, bet_id: str, new_pick: str, new_units: Range[float, 0, 10], new_odds: float):
-    user_key = f"{interaction.guild.id}_{interaction.user.id}"
-    data = get_data()
-    
-    if user_key not in data:
-        return await interaction.response.send_message("You have no bet history.", ephemeral=True)
-    
-    bet_to_update = None
-    for b in data[user_key]:
-        if b['bet_id'] == bet_id:
-            bet_to_update = b
-            break
-            
-    if not bet_to_update:
-        return await interaction.response.send_message(f"Could not find a bet with ID: `{bet_id}`", ephemeral=True)
-
-    bet_to_update["pick"] = new_pick
-    bet_to_update["units"] = new_units
-    bet_to_update["original_odds"] = new_odds
-    bet_to_update["odds"] = convert_to_decimal(new_odds)
-    bet_to_update["status"] = "Pending"
-    bet_to_update["profit"] = 0.0
+    data[target_user_key].append(new_bet)
     save_data(data)
-    
+
+  
     try:
-        async for message in interaction.channel.history(limit=100):
+        async for message in interaction.channel.history(limit=50):
             if message.author == bot.user and message.embeds:
                 footer = message.embeds[0].footer.text
                 if footer and bet_id in footer:
                     await message.delete()
                     break 
-    except Exception:
-        pass
+    except: pass
 
+    
+    embed = discord.Embed(
+        color=discord.Color.blue(), 
+        description=f"**{new_pick}** • `{new_units}u` • `{display_odds}`"
+    )
+    embed.set_author(
+        name=f"{owner_member.display_name}'s {sport.value} Bet (Edited)", 
+        icon_url=owner_member.display_avatar.url
+    )
+    embed.set_footer(text=f"ID: {new_bet_id} • {interaction.created_at.strftime('%I:%M %p')}")
 
-    display_odds = format_odds(new_odds)
-    file = discord.File("gdenimg.jpg", filename="gdenimg.jpg")
-    embed = discord.Embed(title="🎫 UPDATED BET SLIP", color=discord.Color.red(), timestamp=interaction.created_at)
-    embed.set_author(name=interaction.user.display_name, icon_url=interaction.user.display_avatar.url)
-    embed.set_thumbnail(url="attachment://gdenimg.jpg")
-    embed.add_field(name="🏆 EVENT", value=f"`{new_pick}`", inline=False)
-    embed.add_field(name="💰 WAGER", value=f"`{new_units} units`", inline=True)
-    embed.add_field(name="📈 ODDS", value=f"`{display_odds}`", inline=True)
-    embed.set_footer(text=f"ID: {bet_id}")
-
-    await interaction.response.send_message(content=f"✅ Bet `{bet_id}` updated!", file=file, embed=embed)
+    
+    await interaction.channel.send(embed=embed)
+    await interaction.followup.send(f"✅ Bet `{bet_id}` replaced with `{new_bet_id}`.", ephemeral=True)
 
 @bot.tree.command(name="cashout", description="Settle a bet early via payout amount or specific odds")
 async def cashout(interaction: discord.Interaction, bet_id: str, payout_amount: float = None, cashout_odds: float = None):
@@ -698,6 +674,67 @@ async def profile(interaction: discord.Interaction, user: discord.Member = None)
     embed.add_field(name="🏟️ SPORT BREAKDOWN", value=sport_stats or "No sports tracked yet.", inline=False)
     
     await interaction.response.send_message(embed=embed)
+
+@bot.tree.command(name="edithistory", description="ADMIN ONLY: Manually override a bet's details and exact profit.")
+@app_commands.describe(
+    bet_id="The ID of the bet to modify",
+    new_pick="The updated event/pick name",
+    new_units="The updated wager amount",
+    new_odds="The updated odds",
+    status="The final status (Win, Loss, Void, etc.)",
+    result_units="The exact profit/loss in units (e.g., 0.8 or -1.5)"
+)
+@app_commands.choices(status=[
+    Choice(name="Win", value="Win"),
+    Choice(name="Loss", value="Loss"),
+    Choice(name="Void", value="Void"),
+    Choice(name="Pending", value="Pending"),
+    Choice(name="Cashed Out", value="Cashed Out")
+])
+@app_commands.checks.has_permissions(administrator=True)
+async def edithistory(interaction: discord.Interaction, bet_id: str, new_pick: str, new_units: float, new_odds: float, status: Choice[str], result_units: float):
+    await interaction.response.defer(ephemeral=True)
+    
+    data = get_data()
+    guild_prefix = f"{interaction.guild.id}_"
+    target_user_key = None
+    bet_to_fix = None
+
+   
+    for key, bets in data.items():
+        if key.startswith(guild_prefix):
+            bet_to_fix = next((b for b in bets if b['bet_id'] == bet_id), None)
+            if bet_to_fix:
+                target_user_key = key
+                break
+
+    if not bet_to_fix:
+        return await interaction.followup.send(f"❌ Could not find bet `{bet_id}`.", ephemeral=True)
+
+    
+    decimal_odds = convert_to_decimal(new_odds)
+    
+    bet_to_fix.update({
+        "pick": new_pick,
+        "units": new_units,
+        "original_odds": new_odds,
+        "odds": decimal_odds,
+        "status": status.value,
+        "profit": round(result_units, 2) 
+    })
+
+    save_data(data)
+
+   
+    owner_name = bet_to_fix.get('user_name', 'Unknown')
+    pnl_str = f"{'+' if result_units > 0 else ''}{result_units}u"
+    
+    embed = discord.Embed(title="✅ History Overwritten", color=discord.Color.green())
+    embed.add_field(name="User", value=owner_name, inline=True)
+    embed.add_field(name="Result", value=f"**{status.value}** ({pnl_str})", inline=True)
+    embed.set_footer(text=f"ID: {bet_id} • Manual Override")
+
+    await interaction.followup.send(embed=embed, ephemeral=True)
 
 
 @bot.tree.command(name="help", description="View all available commands and how to use the bot")

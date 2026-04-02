@@ -177,6 +177,203 @@ class HistoryPaginator(ui.View):
             self.current_page += 1
             await interaction.response.edit_message(embed=self.create_embed(), view=self)
 
+class CashoutModal(ui.Modal, title="Cash Out Bet"):
+    payout = ui.TextInput(
+        label="Payout Amount (total units received)",
+        placeholder="e.g. 1.8 — leave blank if using odds",
+        required=False,
+        max_length=10
+    )
+    cashout_odds = ui.TextInput(
+        label="Cashout Odds (decimal)",
+        placeholder="e.g. 1.5 — leave blank if using payout",
+        required=False,
+        max_length=10
+    )
+
+    def __init__(self, view: "PendingBetView", entry: dict):
+        super().__init__()
+        self.pending_view = view
+        self.entry = entry
+
+    async def on_submit(self, interaction: discord.Interaction):
+        bet = self.entry['bet']
+        user_key = self.entry['user_key']
+        original_stake = float(bet['units'])
+
+        payout_val = self.payout.value.strip()
+        odds_val = self.cashout_odds.value.strip()
+
+        if payout_val:
+            try:
+                payout_amount = float(payout_val)
+                actual_profit = round(payout_amount - original_stake, 2)
+                display_val = f"{payout_amount}u Payout"
+            except ValueError:
+                return await interaction.response.send_message("❌ Invalid payout amount.", ephemeral=True)
+        elif odds_val:
+            try:
+                co = float(odds_val)
+                actual_profit = round((original_stake * co) - original_stake, 2)
+                display_val = f"{co} Odds"
+            except ValueError:
+                return await interaction.response.send_message("❌ Invalid odds value.", ephemeral=True)
+        else:
+            return await interaction.response.send_message("❌ Provide either a payout amount or odds.", ephemeral=True)
+
+        data = get_data()
+        for b in data.get(user_key, []):
+            if b['bet_id'] == bet['bet_id']:
+                b['status'] = "Cashed Out"
+                b['profit'] = actual_profit
+                break
+        save_data(data)
+
+        bet_id = bet['bet_id']
+        self.pending_view.pending_bets.pop(self.pending_view.current_index)
+        if self.pending_view.current_index >= len(self.pending_view.pending_bets):
+            self.pending_view.current_index = max(0, len(self.pending_view.pending_bets) - 1)
+
+        pnl_str = f"{'+' if actual_profit > 0 else ''}{actual_profit}u"
+        await interaction.response.defer()
+
+        if not self.pending_view.pending_bets:
+            await self.pending_view.message.edit(
+                content=f"💰 Bet `{bet_id}` cashed out ({pnl_str}). No more pending bets!",
+                embed=None, view=None
+            )
+        else:
+            await self.pending_view.message.edit(
+                content=f"💰 Bet `{bet_id}` cashed out ({pnl_str}).",
+                embed=self.pending_view.create_embed(),
+                view=self.pending_view
+            )
+
+class PendingBetView(ui.View):
+    def __init__(self, pending_bets: list, invoker: discord.Member, admin_only_settle: bool = False):
+        super().__init__(timeout=180)
+        self.pending_bets = pending_bets
+        self.current_index = 0
+        self.invoker = invoker
+        self.admin_only_settle = admin_only_settle
+        self.message = None
+
+    def can_settle(self, member: discord.Member, user_key: str) -> bool:
+        is_admin = member.guild_permissions.administrator
+        staff_roles = ['mod', 'moderator', 'staff', 'admin']
+        is_staff = any(r.name.lower() in staff_roles for r in member.roles)
+        is_owner = str(member.id) in user_key
+        if self.admin_only_settle:
+            return is_admin or is_staff
+        return is_owner or is_admin or is_staff
+
+    def create_embed(self) -> discord.Embed:
+        if not self.pending_bets:
+            return discord.Embed(description="No pending bets.", color=discord.Color.green())
+
+        entry = self.pending_bets[self.current_index]
+        bet = entry['bet']
+        total = len(self.pending_bets)
+        display_odds = format_odds(float(bet.get('original_odds', bet['odds'])))
+
+        embed = discord.Embed(color=discord.Color.orange())
+        embed.set_author(name=f"⏳ {entry['display_name']}'s Pending Bet")
+        embed.description = (
+            f"**Pick:** {bet.get('pick', 'Unknown')}\n"
+            f"**Sport:** {bet.get('sport', 'Unknown')}\n"
+            f"**Odds:** `{display_odds}`\n"
+            f"**Wager:** `{bet['units']}u`"
+        )
+
+        ts = bet.get('timestamp', '')
+        footer_base = f"Bet {self.current_index + 1} of {total}  •  ID: {bet['bet_id']}"
+        if ts:
+            try:
+                dt = datetime.datetime.fromisoformat(ts)
+                embed.set_footer(text=f"{footer_base}  •  {dt.strftime('%b %d, %I:%M %p')}")
+            except Exception:
+                embed.set_footer(text=footer_base)
+        else:
+            embed.set_footer(text=footer_base)
+
+        return embed
+
+    async def _settle(self, interaction: discord.Interaction, status: str, profit: float):
+        entry = self.pending_bets[self.current_index]
+        user_key = entry['user_key']
+        bet = entry['bet']
+
+        if not self.can_settle(interaction.user, user_key):
+            return await interaction.response.send_message(
+                "❌ You don't have permission to settle this bet.", ephemeral=True
+            )
+
+        data = get_data()
+        for b in data.get(user_key, []):
+            if b['bet_id'] == bet['bet_id']:
+                b['status'] = status
+                b['profit'] = profit
+                break
+        save_data(data)
+
+        bet_id = bet['bet_id']
+        self.pending_bets.pop(self.current_index)
+        if self.current_index >= len(self.pending_bets):
+            self.current_index = max(0, len(self.pending_bets) - 1)
+
+        pnl_str = f"{'+' if profit > 0 else ''}{profit}u"
+
+        if not self.pending_bets:
+            await interaction.response.edit_message(
+                content=f"✅ Bet `{bet_id}` settled as **{status}** ({pnl_str}). No more pending bets!",
+                embed=None, view=None
+            )
+            return
+
+        await interaction.response.edit_message(
+            content=f"✅ Bet `{bet_id}` settled as **{status}** ({pnl_str}).",
+            embed=self.create_embed(),
+            view=self
+        )
+
+    @ui.button(label="✅ Win", style=discord.ButtonStyle.success, row=0)
+    async def win_btn(self, interaction: discord.Interaction, button: ui.Button):
+        entry = self.pending_bets[self.current_index]
+        bet = entry['bet']
+        profit = round((float(bet['units']) * float(bet['odds'])) - float(bet['units']), 2)
+        await self._settle(interaction, "Win", profit)
+
+    @ui.button(label="❌ Loss", style=discord.ButtonStyle.danger, row=0)
+    async def loss_btn(self, interaction: discord.Interaction, button: ui.Button):
+        entry = self.pending_bets[self.current_index]
+        profit = -float(entry['bet']['units'])
+        await self._settle(interaction, "Loss", profit)
+
+    @ui.button(label="⏹️ Void", style=discord.ButtonStyle.secondary, row=0)
+    async def void_btn(self, interaction: discord.Interaction, button: ui.Button):
+        await self._settle(interaction, "Void", 0.0)
+
+    @ui.button(label="💰 Cash Out", style=discord.ButtonStyle.primary, row=0)
+    async def cashout_btn(self, interaction: discord.Interaction, button: ui.Button):
+        entry = self.pending_bets[self.current_index]
+        if not self.can_settle(interaction.user, entry['user_key']):
+            return await interaction.response.send_message(
+                "❌ You don't have permission to settle this bet.", ephemeral=True
+            )
+        await interaction.response.send_modal(CashoutModal(self, entry))
+
+    @ui.button(label="⬅️ Prev", style=discord.ButtonStyle.gray, row=1)
+    async def prev_btn(self, interaction: discord.Interaction, button: ui.Button):
+        if self.current_index > 0:
+            self.current_index -= 1
+        await interaction.response.edit_message(embed=self.create_embed(), view=self)
+
+    @ui.button(label="Next ➡️", style=discord.ButtonStyle.gray, row=1)
+    async def next_btn(self, interaction: discord.Interaction, button: ui.Button):
+        if self.current_index < len(self.pending_bets) - 1:
+            self.current_index += 1
+        await interaction.response.edit_message(embed=self.create_embed(), view=self)
+
 # --- BOT SETUP ---
 class MyBot(commands.Bot):
     def __init__(self):
@@ -222,6 +419,23 @@ async def bet(interaction: discord.Interaction, sport: Choice[str], pick: str, u
     embed.set_footer(text=f"ID: {bet_id} • {interaction.created_at.strftime('%I:%M %p')}")
 
     await interaction.followup.send(embed=embed)
+
+    tailers = data.get("__tails__", {}).get(user_key, [])
+    for tailer_id in tailers:
+        try:
+            tailer = await bot.fetch_user(int(tailer_id))
+            dm_embed = discord.Embed(
+                color=discord.Color.red(),
+                description=f"**{pick}** • `{units}u` • `{display_odds}`"
+            )
+            dm_embed.set_author(
+                name=f"📣 {interaction.user.display_name} just posted a {sport.value} bet!",
+                icon_url=interaction.user.display_avatar.url
+            )
+            dm_embed.set_footer(text=f"ID: {bet_id}")
+            await tailer.send(embed=dm_embed)
+        except Exception:
+            pass
 
 @bot.event
 async def on_raw_reaction_add(payload):
@@ -362,10 +576,11 @@ class LeaderboardView(ui.View):
             winrate = round((wins / total_settled) * 100, 1) if total_settled > 0 else 0
             roi = round((total_pnl / total_staked) * 100, 1) if total_staked > 0 else 0
             
+            avg_units = round(sum(float(b["units"]) for b in filtered_bets) / len(filtered_bets), 2) if filtered_bets else 0
             user_name = filtered_bets[0].get("user_name", "Unknown User")
             server_stats.append({
                 "name": user_name, "pnl": total_pnl, "record": f"{wins}W-{losses}L",
-                "winrate": winrate, "roi": roi
+                "winrate": winrate, "roi": roi, "avg_units": avg_units
             })
 
         server_stats.sort(key=lambda x: x["pnl"], reverse=True)
@@ -387,7 +602,7 @@ class LeaderboardView(ui.View):
         for i, user in enumerate(page_stats, start + 1):
             medal = "🥇" if i == 1 else "🥈" if i == 2 else "🥉" if i == 3 else f"**#{i}**"
             pnl_display = f"+{user['pnl']}u" if user['pnl'] > 0 else f"{user['pnl']}u"
-            stats_line = f"`{user['record']}` | `{user['winrate']}%` | `{user['roi']}% ROI`"
+            stats_line = f"`{user['record']}` | `{user['winrate']}%` | `{user['roi']}% ROI` | `{user['avg_units']}u avg`"
             leaderboard_text += f"{medal} **{user['name']}**: **{pnl_display}**\n╰ {stats_line}\n"
         
         embed.add_field(name="Rankings", value=leaderboard_text or "No data for this period.", inline=False)
@@ -641,21 +856,26 @@ async def profile(interaction: discord.Interaction, user: discord.Member = None)
     wins = len([b for b in settled_bets if b['status'] == "Win"])
     losses = len([b for b in settled_bets if b['status'] == "Loss"])
     total_pnl = round(sum(float(b['profit']) for b in user_bets), 2)
-    
+    pending_count = len([b for b in user_bets if b.get('status') == 'Pending'])
+
     total_staked = sum(float(b['units']) for b in user_bets if b['status'] in ["Win", "Loss", "Cashed Out"])
     wr = round((wins / len(settled_bets) * 100), 1) if settled_bets else 0
     roi = round((total_pnl / total_staked * 100), 1) if total_staked > 0 else 0
     avg_odds = round(sum(float(b['odds']) for b in user_bets) / len(user_bets), 2) if user_bets else 0
+    avg_units = round(sum(float(b['units']) for b in user_bets) / len(user_bets), 2) if user_bets else 0
 
     embed = discord.Embed(title=f"👤 {target_user.display_name.upper()}'S BETTING PROFILE", color=discord.Color.red())
     embed.set_thumbnail(url=target_user.display_avatar.url)
+
+    if pending_count > 0:
+        embed.description = f"⏳ **{pending_count} pending bet{'s' if pending_count != 1 else ''}**"
 
     embed.add_field(name="📊 RECORD", value=f"`{wins}W-{losses}L`", inline=True)
     embed.add_field(name="🎯 WINRATE", value=f"`{wr}%`", inline=True)
     embed.add_field(name="💰 P/L", value=f"`{total_pnl}u`", inline=True)
     embed.add_field(name="📈 ROI", value=f"`{roi}%`", inline=True)
     embed.add_field(name="🎲 AVG ODDS", value=f"`{avg_odds}`", inline=True)
-    embed.add_field(name="\u200b", value="\u200b", inline=True) # Spacer
+    embed.add_field(name="📦 AVG UNITS", value=f"`{avg_units}u`", inline=True)
 
 
     sport_stats = ""
@@ -761,7 +981,13 @@ async def help(interaction: discord.Interaction):
         "🗑️ **/removebet [id]**\n"
         "Delete a specific bet. Can also use poop emoji on the slip.\n\n"
         "💰 **/pnl**\n"
-        "Quick check of your total units won/lost and overall record."
+        "Quick check of your total units won/lost and overall record.\n\n"
+        "⏳ **/pending (@user)**\n"
+        "View and settle a user's pending bets with interactive buttons. Defaults to yourself.\n\n"
+        "📋 **/pendingall**\n"
+        "View all pending bets across the server. Anyone can browse; only admins/staff can settle.\n\n"
+        "🔔 **/tail @user**\n"
+        "Get a private DM whenever that user posts a bet. Run again on the same user to untail."
     )
     embed.add_field(name="🚀 Available Commands", value=all_cmds, inline=False)
 
@@ -776,5 +1002,83 @@ async def help(interaction: discord.Interaction):
     embed.set_footer(text="Tip: Use the Bet ID found at the bottom of every slip for edits/removals.")
 
     await interaction.response.send_message(embed=embed)
+
+@bot.tree.command(name="pending", description="View and settle a user's pending bets")
+@app_commands.describe(user="The user to check (defaults to yourself)")
+async def pending(interaction: discord.Interaction, user: discord.Member = None):
+    await interaction.response.defer()
+    target = user or interaction.user
+    data = get_data()
+    user_key = f"{interaction.guild.id}_{target.id}"
+
+    pending_bets = [
+        {'user_key': user_key, 'bet': b, 'display_name': target.display_name}
+        for b in data.get(user_key, []) if b.get('status') == 'Pending'
+    ]
+
+    if not pending_bets:
+        return await interaction.followup.send(
+            f"No pending bets for {target.display_name}.", ephemeral=True
+        )
+
+    view = PendingBetView(pending_bets, interaction.user, admin_only_settle=False)
+    msg = await interaction.followup.send(embed=view.create_embed(), view=view)
+    view.message = msg
+
+@bot.tree.command(name="pendingall", description="View all pending bets across the server")
+async def pendingall(interaction: discord.Interaction):
+    await interaction.response.defer()
+    data = get_data()
+    guild_prefix = f"{interaction.guild.id}_"
+
+    pending_bets = []
+    for key, bets in data.items():
+        if not key.startswith(guild_prefix):
+            continue
+        for b in bets:
+            if b.get('status') == 'Pending':
+                pending_bets.append({
+                    'user_key': key,
+                    'bet': b,
+                    'display_name': b.get('user_name', 'Unknown')
+                })
+
+    pending_bets.sort(key=lambda x: x['bet'].get('timestamp', ''))
+
+    if not pending_bets:
+        return await interaction.followup.send("No pending bets on this server.", ephemeral=True)
+
+    view = PendingBetView(pending_bets, interaction.user, admin_only_settle=True)
+    msg = await interaction.followup.send(embed=view.create_embed(), view=view)
+    view.message = msg
+
+@bot.tree.command(name="tail", description="Get mentioned whenever a user posts a new bet")
+@app_commands.describe(user="The bettor you want to follow (run again to untail)")
+async def tail(interaction: discord.Interaction, user: discord.Member):
+    if user.id == interaction.user.id:
+        return await interaction.response.send_message("❌ You can't tail yourself.", ephemeral=True)
+    if user.bot:
+        return await interaction.response.send_message("❌ You can't tail a bot.", ephemeral=True)
+
+    data = get_data()
+    tails = data.setdefault("__tails__", {})
+    tail_key = f"{interaction.guild.id}_{user.id}"
+    tailer_id = str(interaction.user.id)
+    tailers = tails.setdefault(tail_key, [])
+
+    if tailer_id in tailers:
+        tailers.remove(tailer_id)
+        if not tailers:
+            del tails[tail_key]
+        save_data(data)
+        await interaction.response.send_message(
+            f"🔕 You are no longer tailing **{user.display_name}**.", ephemeral=True
+        )
+    else:
+        tailers.append(tailer_id)
+        save_data(data)
+        await interaction.response.send_message(
+            f"🔔 You are now tailing **{user.display_name}**! You'll receive a DM every time they post a bet.", ephemeral=True
+        )
 
 bot.run(token)

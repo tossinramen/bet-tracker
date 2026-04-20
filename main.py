@@ -1,4 +1,5 @@
 import datetime
+from zoneinfo import ZoneInfo
 
 import discord
 from discord import app_commands, ui
@@ -26,7 +27,7 @@ SPORTS_LIST = [
     "Golf", "Rainbow 6"
 ]
 
-# --- DATA HELPERS ---
+
 def convert_to_decimal(odds_input: float) -> float:
     # If odds are between -100 and 100, assume they are already Decimal
     if -100 < odds_input < 100:
@@ -40,12 +41,12 @@ def convert_to_decimal(odds_input: float) -> float:
     return round(odds_input, 2) 
 
 def format_odds(odds_input: float) -> str:
-    # 1. Handle Decimal Odds (anything between -100 and 100)
+    
     if -100 < odds_input < 100:
         if odds_input <= 1.0:
-            return f"{odds_input}" # Avoid division by zero
+            return f"{odds_input}" 
         
-        # Calculate American equivalent for the label
+      
         if odds_input >= 2.0:
             ame = int((odds_input - 1) * 100)
             return f"{odds_input} (+{ame})"
@@ -53,7 +54,7 @@ def format_odds(odds_input: float) -> str:
             ame = int(-100 / (odds_input - 1))
             return f"{odds_input} ({ame})"
 
-    # 2. Handle American Odds (anything >= 100 or <= -100)
+  
     decimal = convert_to_decimal(odds_input)
     sign = "+" if odds_input > 0 else ""
     return f"{decimal} ({sign}{int(odds_input)})"
@@ -61,7 +62,7 @@ def format_odds(odds_input: float) -> str:
 
 def get_data():
     if os.path.exists(DATA_FILE):
-        with open(DATA_FILE, "r") as f:
+        with open(DATA_FILE, "r", encoding="utf-8") as f:
             try:
                 return json.load(f)
             except json.JSONDecodeError:
@@ -69,10 +70,10 @@ def get_data():
     return {}
 
 def save_data(data):
-    with open(DATA_FILE, "w") as f:
-        json.dump(data, f, indent=4)
+    with open(DATA_FILE, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=4, ensure_ascii=False)
 
-# --- UI COMPONENTS ---
+
 class LeaderboardPaginator(ui.View):
     def __init__(self, stats, guild_name):
         super().__init__(timeout=60)
@@ -141,7 +142,7 @@ class HistoryPaginator(ui.View):
             elif status == "Loss": emoji = "❌"
             elif status == "Cashed Out": emoji = "💰"
             elif status == "Void": emoji = "⏹️"
-            else: emoji = "⏳" # Pending
+            else: emoji = "⏳" 
             
             profit_val = float(b.get('profit', 0.0))
             
@@ -178,10 +179,86 @@ class HistoryPaginator(ui.View):
             self.current_page += 1
             await interaction.response.edit_message(embed=self.create_embed(), view=self)
 
+class EditBetModal(ui.Modal, title="Edit Bet"):
+    def __init__(self, view: "PendingBetView", entry: dict):
+        super().__init__()
+        self.pending_view = view
+        self.entry = entry
+        bet = entry['bet']
+
+        self.sport_input = ui.TextInput(
+            label="Sport",
+            default=str(bet.get('sport', '')),
+            max_length=50
+        )
+        self.pick_input = ui.TextInput(
+            label="Pick / Event",
+            default=str(bet.get('pick', '')),
+            max_length=200
+        )
+        self.units_input = ui.TextInput(
+            label="Units",
+            default=str(bet.get('units', '')),
+            max_length=10
+        )
+        self.odds_input = ui.TextInput(
+            label="Odds (decimal or American, e.g. 1.91 or -110)",
+            default=str(bet.get('original_odds', bet.get('odds', ''))),
+            max_length=10
+        )
+
+        self.add_item(self.sport_input)
+        self.add_item(self.pick_input)
+        self.add_item(self.units_input)
+        self.add_item(self.odds_input)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        bet = self.entry['bet']
+        user_key = self.entry['user_key']
+
+        try:
+            new_units = float(self.units_input.value.strip())
+        except ValueError:
+            return await interaction.response.send_message("❌ Invalid units value.", ephemeral=True)
+
+        try:
+            new_odds_raw = float(self.odds_input.value.strip())
+        except ValueError:
+            return await interaction.response.send_message("❌ Invalid odds value.", ephemeral=True)
+
+        new_sport = self.sport_input.value.strip()
+        new_pick = self.pick_input.value.strip()
+        new_decimal_odds = convert_to_decimal(new_odds_raw)
+
+        data = get_data()
+        for b in data.get(user_key, []):
+            if b['bet_id'] == bet['bet_id']:
+                b['sport'] = new_sport
+                b['pick'] = new_pick
+                b['units'] = new_units
+                b['odds'] = new_decimal_odds
+                b['original_odds'] = new_odds_raw
+                break
+        save_data(data)
+
+       
+        bet['sport'] = new_sport
+        bet['pick'] = new_pick
+        bet['units'] = new_units
+        bet['odds'] = new_decimal_odds
+        bet['original_odds'] = new_odds_raw
+
+        await interaction.response.edit_message(
+            content=f"✏️ Bet `{bet['bet_id']}` updated.",
+            embed=self.pending_view.create_embed(),
+            view=self.pending_view
+        )
+
+
 class CashoutModal(ui.Modal, title="Cash Out Bet"):
     payout = ui.TextInput(
-        label="Payout Amount (total units received)",
-        placeholder="e.g. 1.8 — leave blank if using odds",
+        label="Profit / Loss (e.g. -0.5 or +1.8)",
+        placeholder="e.g. -0.5 — leave blank if using odds",
         required=False,
         max_length=10
     )
@@ -208,10 +285,10 @@ class CashoutModal(ui.Modal, title="Cash Out Bet"):
         if payout_val:
             try:
                 payout_amount = float(payout_val)
-                actual_profit = round(payout_amount - original_stake, 2)
-                display_val = f"{payout_amount}u Payout"
+                actual_profit = round(payout_amount, 2)
+                display_val = f"{payout_amount:+}u P/L"
             except ValueError:
-                return await interaction.response.send_message("❌ Invalid payout amount.", ephemeral=True)
+                return await interaction.response.send_message("❌ Invalid profit/loss amount.", ephemeral=True)
         elif odds_val:
             try:
                 co = float(odds_val)
@@ -291,7 +368,11 @@ class PendingBetView(ui.View):
         if ts:
             try:
                 dt = datetime.datetime.fromisoformat(ts)
-                embed.set_footer(text=f"{footer_base}  •  {dt.strftime('%b %d, %I:%M %p')}")
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=ZoneInfo("America/New_York"))
+                else:
+                    dt = dt.astimezone(ZoneInfo("America/New_York"))
+                embed.set_footer(text=f"{footer_base}  •  {dt.strftime('%b %d, %I:%M %p')} EST")
             except Exception:
                 embed.set_footer(text=footer_base)
         else:
@@ -375,7 +456,16 @@ class PendingBetView(ui.View):
             self.current_index += 1
         await interaction.response.edit_message(embed=self.create_embed(), view=self)
 
-# --- BOT SETUP ---
+    @ui.button(label="✏️ Edit", style=discord.ButtonStyle.primary, row=1)
+    async def edit_btn(self, interaction: discord.Interaction, button: ui.Button):
+        entry = self.pending_bets[self.current_index]
+        if not self.can_settle(interaction.user, entry['user_key']):
+            return await interaction.response.send_message(
+                "❌ You don't have permission to edit this bet.", ephemeral=True
+            )
+        await interaction.response.send_modal(EditBetModal(self, entry))
+
+
 class MyBot(commands.Bot):
     def __init__(self):
         super().__init__(command_prefix="/", intents=intents)
@@ -402,7 +492,7 @@ async def bet(interaction: discord.Interaction, sport: Choice[str], pick: str, u
     data[user_key].append({
         "bet_id": bet_id, "sport": sport.value, "pick": pick, "units": units, 
         "odds": decimal_odds, "original_odds": odds, "status": "Pending", 
-        "profit": 0.0, "user_name": interaction.user.display_name, "timestamp": datetime.datetime.now().isoformat()
+        "profit": 0.0, "user_name": interaction.user.display_name, "timestamp": datetime.datetime.now(ZoneInfo("America/New_York")).isoformat()
     })
     save_data(data)
 
@@ -417,7 +507,8 @@ async def bet(interaction: discord.Interaction, sport: Choice[str], pick: str, u
         name=f"{interaction.user.display_name}'s {sport.value} Bet", 
         icon_url=interaction.user.display_avatar.url
     )
-    embed.set_footer(text=f"ID: {bet_id} • {interaction.created_at.strftime('%I:%M %p')}")
+    est_time = interaction.created_at.astimezone(ZoneInfo("America/New_York"))
+    embed.set_footer(text=f"ID: {bet_id} • {est_time.strftime('%I:%M %p')} EST")
 
     await interaction.followup.send(embed=embed)
 
@@ -434,7 +525,10 @@ async def bet(interaction: discord.Interaction, sport: Choice[str], pick: str, u
                 icon_url=interaction.user.display_avatar.url
             )
             dm_embed.set_footer(text=f"ID: {bet_id}")
-            await tailer.send(embed=dm_embed)
+            await tailer.send(
+                content=f"📣 **{interaction.user.display_name}** just posted a **{sport.value}** bet!",
+                embed=dm_embed
+            )
         except Exception:
             pass
 
@@ -502,7 +596,7 @@ async def on_raw_reaction_remove(payload):
     if message.embeds and message.embeds[0].footer.text:
         footer_text = message.embeds[0].footer.text
         if "ID: " in footer_text:
-            # FIX: Grab only the first 8 characters of the ID, ignoring the bullet and timestamp
+           
             bet_id = footer_text.split("ID: ")[1][:8].strip()
             
             user_key = f"{payload.guild_id}_{payload.user_id}"
@@ -545,29 +639,39 @@ class LeaderboardView(ui.View):
 
     def get_filtered_stats(self):
         server_stats = []
-        now = datetime.datetime.now()
+        now = datetime.datetime.now(ZoneInfo("America/New_York"))
+
+        # Compute current week's Monday 00:00 through Sunday 23:59:59 in EST
+        days_since_monday = now.weekday()  # Monday=0, Sunday=6
+        week_start = (now - datetime.timedelta(days=days_since_monday)).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        week_end = week_start + datetime.timedelta(days=6, hours=23, minutes=59, seconds=59)
 
         for key, user_bets in self.all_data.items():
             if not key.startswith(f"{self.guild_id}_"): continue
             
-            # Filter bets by timeframe
+            
             filtered_bets = []
             for b in user_bets:
                 if self.timeframe == "All-Time":
                     filtered_bets.append(b)
                 else:
-                    # Parse timestamp (handle old bets without timestamps as 'All-Time' only)
+                    
                     if "timestamp" not in b: continue
                     ts = datetime.datetime.fromisoformat(b["timestamp"])
-                    days_diff = (now - ts).days
-                    if self.timeframe == "Weekly" and days_diff <= 7:
+                    if ts.tzinfo is None:
+                        ts = ts.replace(tzinfo=ZoneInfo("America/New_York"))
+                    else:
+                        ts = ts.astimezone(ZoneInfo("America/New_York"))
+                    if self.timeframe == "Weekly" and week_start <= ts <= week_end:
                         filtered_bets.append(b)
-                    elif self.timeframe == "Monthly" and days_diff <= 30:
+                    elif self.timeframe == "Monthly" and (now - ts).days <= 30:
                         filtered_bets.append(b)
 
             if not filtered_bets: continue
 
-            # Calculate stats for the filtered period
+           
             total_pnl = round(sum(float(b["profit"]) for b in filtered_bets), 2)
             wins = len([b for b in filtered_bets if b.get("status") == "Win"])
             losses = len([b for b in filtered_bets if b.get("status") == "Loss"])
@@ -578,7 +682,8 @@ class LeaderboardView(ui.View):
             roi = round((total_pnl / total_staked) * 100, 1) if total_staked > 0 else 0
             
             avg_units = round(sum(float(b["units"]) for b in filtered_bets) / len(filtered_bets), 2) if filtered_bets else 0
-            user_name = filtered_bets[0].get("user_name", "Unknown User")
+            
+            user_name = user_bets[-1].get("user_name", "Unknown User")
             server_stats.append({
                 "name": user_name, "pnl": total_pnl, "record": f"{wins}W-{losses}L",
                 "winrate": winrate, "roi": roi, "avg_units": avg_units
@@ -613,7 +718,7 @@ class LeaderboardView(ui.View):
 
     @ui.select(placeholder="Choose Timeframe", options=[
         discord.SelectOption(label="All-Time", emoji="🌎"),
-        discord.SelectOption(label="Weekly", description="Last 7 days", emoji="📅"),
+        discord.SelectOption(label="Weekly", description="Mon 12am – Sun 11:59pm (EST)", emoji="📅"),
         discord.SelectOption(label="Monthly", description="Last 30 days", emoji="🌙")
     ])
     async def select_timeframe(self, interaction: discord.Interaction, select: ui.Select):
@@ -689,7 +794,7 @@ async def removebet(interaction: discord.Interaction, bet_id: str):
     staff_roles = ['mod', 'moderator', 'staff', 'admin']
     is_staff = any(role.name.lower() in staff_roles for role in interaction.user.roles)
 
-    # Search the whole server for the ID so you don't have to tag the user
+
     guild_prefix = f"{interaction.guild.id}_"
     for key, bets in data.items():
         if key.startswith(guild_prefix):
@@ -794,7 +899,12 @@ async def editbet(interaction: discord.Interaction, bet_id: str, sport: Choice[s
     await interaction.channel.send(embed=embed)
     await interaction.followup.send(f"✅ Bet `{bet_id}` replaced with `{new_bet_id}`.", ephemeral=True)
 
-@bot.tree.command(name="cashout", description="Settle a bet early via payout amount or specific odds")
+@bot.tree.command(name="cashout", description="Settle a bet early via profit/loss amount or specific odds")
+@app_commands.describe(
+    bet_id="The ID of the bet to cash out",
+    payout_amount="Net profit/loss in units (e.g. -0.5 or +1.8)",
+    cashout_odds="Cashout odds in decimal (e.g. 1.5)"
+)
 async def cashout(interaction: discord.Interaction, bet_id: str, payout_amount: float = None, cashout_odds: float = None):
     user_key = f"{interaction.guild.id}_{interaction.user.id}"
     data = get_data()
@@ -809,8 +919,8 @@ async def cashout(interaction: discord.Interaction, bet_id: str, payout_amount: 
     original_stake = float(bet_to_pull["units"])
     
     if payout_amount is not None:
-        actual_profit = round(payout_amount - original_stake, 2)
-        display_val = f"{payout_amount}u Payout"
+        actual_profit = round(payout_amount, 2)
+        display_val = f"{payout_amount:+}u P/L"
     elif cashout_odds is not None:
         actual_profit = round((original_stake * cashout_odds) - original_stake, 2)
         display_val = f"{cashout_odds} Odds"

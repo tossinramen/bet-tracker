@@ -1,8 +1,9 @@
 # Bet Tracking Bot Tester
 
-A Discord bot for tracking, settling, and comparing sports bets within a discord server. Supports American and decimal odds, a full stats profile per user, a server-wide leaderboard, and a tail system to follow other bettors.
+A Discord bot for tracking, settling, and comparing sports bets within a discord server. Supports American and decimal odds, posting/editing/deleting bets with ease, a full stats profile per user, a server-wide leaderboard, and a tail system to follow other bettors with bets being directly sent to DMs.
 
 Currently used by 3 different servers, with 1000+ users in total.
+Contact me on discord on email for an invite link for the bot, or host it yourself using the code. 
 
 Examples of usage:
 <img width="364" height="511" alt="image" src="https://github.com/user-attachments/assets/624d9660-f36e-45fa-8d50-4a5988483d0c" />

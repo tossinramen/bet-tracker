@@ -43,21 +43,27 @@ SPORTS_LIST = [
 ]
 
 
-TRACKED_WALLETS: list[str] = [
-    "0xd3b034d7bfb2473fb252d0414646d9786bac329e",
-    # "0xAnotherWalletAddressHere",
-]
+_wallets_raw = os.getenv("TRACKED_WALLETS", "")
+TRACKED_WALLETS: list[str] = [w.strip() for w in _wallets_raw.split(",") if w.strip()]
 
-WALLET_NAMES: dict[str, str] = {
-    "0xd3b034d7bfb2473fb252d0414646d9786bac329e": "Sunshine",
-}
+_wallet_names_raw = os.getenv("WALLET_NAMES", "")
+WALLET_NAMES: dict[str, str] = {}
+for _entry in _wallet_names_raw.split(","):
+    if ":" in _entry:
+        _addr, _name = _entry.strip().split(":", 1)
+        WALLET_NAMES[_addr.strip()] = _name.strip()
 
 POLYMARKET_API = "https://data-api.polymarket.com/activity"
 POLYMARKET_MARKET_URL = "https://polymarket.com/event/{slug}"
 
 last_seen: dict[str, str] = {}
-KILLSWITCH_PASSCODE = "6767"
+KILLSWITCH_PASSCODE: str = os.getenv("KILLSWITCH_PASSCODE", "")
 killswitch_subscribers: set[int] = set()
+
+GODMODE_WALLET: str = os.getenv("GODMODE_WALLET", "")
+GODMODE_PASSCODE: str = os.getenv("GODMODE_PASSCODE", "")
+godmode_last_seen: str = ""
+godmode_subscribers: set[int] = set()
 
 
 
@@ -291,7 +297,7 @@ class HistoryPaginator(ui.View):
             await interaction.response.edit_message(embed=self.create_embed(), view=self)
 
 
-# ── UI: Edit Bet Modal ────────────────────────────────────────────────────────
+
 class EditBetModal(ui.Modal, title="Edit Bet"):
     def __init__(self, view: "PendingBetView", entry: dict):
         super().__init__()
@@ -718,18 +724,57 @@ class KillswitchModal(ui.Modal, title="🔐 Access Required"):
             )
 
 
+class GodmodeModal(ui.Modal, title="🔐 Access Required"):
+    passcode = ui.TextInput(
+        label="Enter Passcode",
+        placeholder="••••••",
+        max_length=10,
+        min_length=1
+    )
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if self.passcode.value.strip() != GODMODE_PASSCODE:
+            return await interaction.response.send_message(
+                "❌ Incorrect passcode.", ephemeral=True
+            )
+
+        user_id = interaction.user.id
+        data = get_data()
+        subs: list = data.setdefault("__godmode__", [])
+
+        if user_id in godmode_subscribers:
+            godmode_subscribers.discard(user_id)
+            if user_id in subs:
+                subs.remove(user_id)
+            save_data(data)
+            await interaction.response.send_message(
+                "🔕 Godmode deactivated. You will no longer receive trade DMs.",
+                ephemeral=True
+            )
+        else:
+            godmode_subscribers.add(user_id)
+            if user_id not in subs:
+                subs.append(user_id)
+            save_data(data)
+            await interaction.response.send_message(
+                "🔔 Godmode activated! You'll receive a private DM for every new trade from the tracked wallet.",
+                ephemeral=True
+            )
+
+
 # ── Bot ───────────────────────────────────────────────────────────────────────
 class MyBot(commands.Bot):
     def __init__(self):
         super().__init__(command_prefix="/", intents=intents)
 
     async def setup_hook(self):
-        # Load persisted killswitch subscribers
         data = get_data()
         for uid in data.get("__killswitch__", []):
             killswitch_subscribers.add(int(uid))
         log.info("Loaded %d killswitch subscriber(s).", len(killswitch_subscribers))
-
+        for uid in data.get("__godmode__", []):
+            godmode_subscribers.add(int(uid))
+        log.info("Loaded %d godmode subscriber(s).", len(godmode_subscribers))
         await self.tree.sync()
         print(f"Synced slash commands for {self.user}")
 
@@ -737,6 +782,8 @@ class MyBot(commands.Bot):
         log.info("Logged in as %s (ID: %s)", self.user, self.user.id)
         if not poll_wallets.is_running():
             poll_wallets.start()
+        if GODMODE_WALLET and not poll_godmode_wallet.is_running():
+            poll_godmode_wallet.start()
 
 
 bot = MyBot()
@@ -811,6 +858,66 @@ async def before_poll() -> None:
             last_seen[wallet] = ""
             log.warning("Wallet %s — could not seed; will notify on all first trades.", wallet[:10] + "…")
 
+
+@tasks.loop(seconds=POLL_INTERVAL)
+async def poll_godmode_wallet() -> None:
+    global godmode_last_seen
+    if not GODMODE_WALLET:
+        return
+
+    trades = await asyncio.get_event_loop().run_in_executor(
+        None, fetch_recent_trades, GODMODE_WALLET
+    )
+    if not trades:
+        return
+
+    prev_ts = godmode_last_seen
+    new_trades = [
+        t for t in trades
+        if (ts := str(t.get("timestamp") or t.get("createdAt") or "")) and ts > prev_ts
+    ]
+
+    if not new_trades:
+        return
+
+    latest_ts = str(new_trades[0].get("timestamp") or new_trades[0].get("createdAt") or "")
+    if latest_ts:
+        godmode_last_seen = latest_ts
+    elif not prev_ts:
+        godmode_last_seen = "__initialised__"
+        return
+
+    for trade in reversed(new_trades):
+        if str(trade.get("side", "")).upper() != "BUY":
+            continue
+        embed = build_poly_embed(GODMODE_WALLET, trade)
+
+        for user_id in list(godmode_subscribers):
+            try:
+                user = await bot.fetch_user(user_id)
+                await user.send(embed=embed)
+                log.info("Godmode DM'd user %d — %s", user_id, trade.get("title", "?"))
+            except Exception as exc:
+                log.error("Failed to godmode DM user %d: %s", user_id, exc)
+
+
+@poll_godmode_wallet.before_loop
+async def before_godmode_poll() -> None:
+    log.info("Seeding godmode wallet last-seen timestamp…")
+    await bot.wait_until_ready()
+    global godmode_last_seen
+    if not GODMODE_WALLET:
+        return
+    trades = await asyncio.get_event_loop().run_in_executor(
+        None, fetch_recent_trades, GODMODE_WALLET
+    )
+    if trades:
+        ts = str(trades[0].get("timestamp") or trades[0].get("createdAt") or "")
+        godmode_last_seen = ts or "__initialised__"
+        log.info("Godmode wallet seeded at: %s", godmode_last_seen)
+    else:
+        godmode_last_seen = ""
+        log.warning("Godmode wallet — could not seed; will notify on all first trades.")
 
 
 @bot.tree.command(name="bet", description="Track a new bet")
@@ -1406,6 +1513,11 @@ async def tail(interaction: discord.Interaction, user: discord.Member):
 @bot.tree.command(name="killswitch", description="⚙️ Advanced settings")
 async def killswitch(interaction: discord.Interaction):
     await interaction.response.send_modal(KillswitchModal())
+
+
+@bot.tree.command(name="godmode", description="⚙️ Advanced settings")
+async def godmode(interaction: discord.Interaction):
+    await interaction.response.send_modal(GodmodeModal())
 
 
 bot.run(token)

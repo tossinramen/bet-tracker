@@ -1,66 +1,92 @@
+import asyncio
 import datetime
+import json
+import logging
+import os
+import uuid
 from zoneinfo import ZoneInfo
 
 import discord
+import requests
 from discord import app_commands, ui
-from discord.app_commands import Choice, Range 
-from discord.ext import commands
-import os
-import json
-import uuid 
+from discord.app_commands import Choice, Range
+from discord.ext import commands, tasks
 from dotenv import load_dotenv
 
 load_dotenv()
-token = os.getenv('DISCORD_TOKEN')
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+)
+log = logging.getLogger(__name__)
+
+
+token: str = os.getenv("DISCORD_TOKEN", "")
+POLY_CHANNEL_ID: int = int(os.getenv("CHANNEL_ID", "0"))
+POLL_INTERVAL: int = 30  # seconds
 
 intents = discord.Intents.default()
 intents.message_content = True
 intents.members = True
-intents.reactions = True 
+intents.reactions = True
+
 DATA_FILE = "bets.json"
 
 SPORTS_LIST = [
-    "League", "Basketball", "CS2", "Val", "Dota", "Tennis", "MMA", 
-    "Cricket", "Baseball", "Soccer", "Hockey", "Kalshi/Poly Trades", 
-    "COD", "Table Tennis", "Badminton", "Volleyball", "Rugby", 
+    "League", "Basketball", "CS2", "Val", "Dota", "Tennis", "MMA",
+    "Cricket", "Baseball", "Soccer", "Hockey", "Kalshi/Poly Trades",
+    "COD", "Table Tennis", "Badminton", "Volleyball", "Rugby",
     "Boxing", "Darts", "Snooker", "Electronic Sports", "Mixed Parlay",
     "Golf", "Rainbow 6"
 ]
 
 
+TRACKED_WALLETS: list[str] = [
+    "0xd3b034d7bfb2473fb252d0414646d9786bac329e",
+    # "0xAnotherWalletAddressHere",
+]
+
+WALLET_NAMES: dict[str, str] = {
+    "0xd3b034d7bfb2473fb252d0414646d9786bac329e": "Sunshine",
+}
+
+POLYMARKET_API = "https://data-api.polymarket.com/activity"
+POLYMARKET_MARKET_URL = "https://polymarket.com/event/{slug}"
+
+last_seen: dict[str, str] = {}
+KILLSWITCH_PASSCODE = "6767"
+killswitch_subscribers: set[int] = set()
+
+
+
 def convert_to_decimal(odds_input: float) -> float:
-    # If odds are between -100 and 100, assume they are already Decimal
     if -100 < odds_input < 100:
         return round(odds_input, 2)
-    # American Positive (e.g., +220)
-    if odds_input >= 100:  
+    if odds_input >= 100:
         return round((odds_input / 100) + 1, 2)
-    # American Negative (e.g., -110)
-    if odds_input <= -100:  
+    if odds_input <= -100:
         return round((100 / abs(odds_input)) + 1, 2)
-    return round(odds_input, 2) 
+    return round(odds_input, 2)
+
 
 def format_odds(odds_input: float) -> str:
-    
     if -100 < odds_input < 100:
         if odds_input <= 1.0:
-            return f"{odds_input}" 
-        
-      
+            return f"{odds_input}"
         if odds_input >= 2.0:
             ame = int((odds_input - 1) * 100)
             return f"{odds_input} (+{ame})"
         else:
             ame = int(-100 / (odds_input - 1))
             return f"{odds_input} ({ame})"
-
-  
     decimal = convert_to_decimal(odds_input)
     sign = "+" if odds_input > 0 else ""
     return f"{decimal} ({sign}{int(odds_input)})"
 
 
-def get_data():
+def get_data() -> dict:
     if os.path.exists(DATA_FILE):
         with open(DATA_FILE, "r", encoding="utf-8") as f:
             try:
@@ -69,9 +95,95 @@ def get_data():
                 return {}
     return {}
 
-def save_data(data):
+
+def save_data(data: dict) -> None:
     with open(DATA_FILE, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=4, ensure_ascii=False)
+
+
+
+def get_proxies() -> dict[str, str] | None:
+    proxy_url = os.getenv("PROXY_URL", "").strip()
+    if not proxy_url:
+        log.warning("No PROXY_URL set — sending requests directly (may be geo-blocked).")
+        return None
+    return {"http": proxy_url, "https": proxy_url}
+
+
+def fetch_recent_trades(wallet: str) -> list[dict]:
+    params = {"user": wallet, "type": "TRADE", "limit": 5}
+    proxies = get_proxies()
+    kwargs: dict = {"params": params, "timeout": 15}
+    if proxies:
+        kwargs["proxies"] = proxies
+
+    try:
+        resp = requests.get(POLYMARKET_API, **kwargs)
+        if resp.status_code == 403:
+            log.error("403 Forbidden for wallet %s — IP may be geo-blocked.", wallet)
+            return []
+        resp.raise_for_status()
+        data = resp.json()
+        if isinstance(data, list):
+            return data
+        if isinstance(data, dict) and "data" in data:
+            return data["data"]
+        log.warning("Unexpected API response shape for %s: %s", wallet, type(data))
+        return []
+    except requests.exceptions.Timeout:
+        log.error("Request timed out for wallet %s.", wallet)
+    except requests.exceptions.ProxyError as exc:
+        log.error("Proxy error for wallet %s: %s", wallet, exc)
+    except requests.exceptions.ConnectionError as exc:
+        log.error("Connection error for wallet %s: %s", wallet, exc)
+    except requests.exceptions.RequestException as exc:
+        log.error("API request failed for wallet %s: %s", wallet, exc)
+    return []
+
+
+def build_poly_embed(wallet: str, trade: dict) -> discord.Embed:
+    trader_name = WALLET_NAMES.get(wallet.lower()) or WALLET_NAMES.get(wallet) or f"{wallet[:6]}…{wallet[-4:]}"
+    side_raw: str = str(trade.get("side", "unknown")).upper()
+
+    colour_map = {"BUY": discord.Colour.green(), "SELL": discord.Colour.red()}
+    colour = colour_map.get(side_raw, discord.Colour.greyple())
+
+    title: str = trade.get("title") or trade.get("market", "Unknown Market")
+    slug: str = trade.get("slug", "")
+    size: float = float(trade.get("size") or trade.get("amount") or 0)
+    price: float = float(trade.get("price") or 0)
+    outcome: str = trade.get("outcome") or trade.get("outcomeName") or "—"
+    ts_raw = trade.get("timestamp") or trade.get("createdAt") or ""
+
+    try:
+        dt = datetime.datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
+        ts_display = dt.strftime("%Y-%m-%d %H:%M:%S UTC")
+    except (ValueError, AttributeError):
+        ts_display = ts_raw or "Unknown"
+
+    decimal_odds = round(1 / price, 2) if price > 0 else 0
+    price_display = f"${price:.2f} ({decimal_odds})"
+
+    market_url = POLYMARKET_MARKET_URL.format(slug=slug) if slug else "https://polymarket.com"
+
+    embed = discord.Embed(
+        title=f"🟢 BUY — {title}",
+        url=market_url,
+        colour=colour,
+        timestamp=datetime.datetime.now(tz=datetime.timezone.utc),
+    )
+    embed.add_field(name="Trader", value=f"`{trader_name}`", inline=True)
+    embed.add_field(name="Side", value=side_raw, inline=True)
+    embed.add_field(name="Outcome", value=outcome, inline=True)
+    embed.add_field(name="Size (shares)", value=f"{size:,.4f}", inline=True)
+    embed.add_field(name="Price", value=price_display, inline=True)
+    embed.add_field(name="Value (USD)", value=f"${size * price:,.2f}", inline=True)
+    embed.add_field(name="Time", value=ts_display, inline=False)
+    if slug:
+        embed.add_field(name="Market Link", value=f"[View on Polymarket]({market_url})", inline=False)
+    embed.set_footer(text=f"Full wallet: {wallet}")
+    return embed
+
 
 
 class LeaderboardPaginator(ui.View):
@@ -80,29 +192,27 @@ class LeaderboardPaginator(ui.View):
         self.stats = stats
         self.guild_name = guild_name
         self.current_page = 0
-        self.per_page = 10 
-        self.message = None 
+        self.per_page = 10
+        self.message = None
 
     def create_embed(self):
         start = self.current_page * self.per_page
         end = start + self.per_page
         page_stats = self.stats[start:end]
-        
+
         embed = discord.Embed(
             title=f"🏆 {self.guild_name} Betting Leaderboard",
             color=discord.Color.red(),
             description="Ranked by total units won/lost."
         )
-        
+
         leaderboard_text = ""
         for i, user in enumerate(page_stats, start + 1):
             medal = "🥇" if i == 1 else "🥈" if i == 2 else "🥉" if i == 3 else f"**#{i}**"
             pnl_display = f"+{user['pnl']}u" if user['pnl'] > 0 else f"{user['pnl']}u"
-            
-           
             stats_line = f"`{user['record']}` | `{user['winrate']}%` | `{user['roi']}% ROI`"
             leaderboard_text += f"{medal} **{user['name']}**: **{pnl_display}**\n╰ {stats_line}\n"
-        
+
         embed.add_field(name="Rankings", value=leaderboard_text or "No data for this page.", inline=False)
         total_pages = (len(self.stats) - 1) // self.per_page + 1
         embed.set_footer(text=f"Page {self.current_page + 1} of {total_pages}")
@@ -120,49 +230,50 @@ class LeaderboardPaginator(ui.View):
             self.current_page += 1
             await interaction.response.edit_message(embed=self.create_embed(), view=self)
 
+
+
 class HistoryPaginator(ui.View):
     def __init__(self, bets, user_name):
         super().__init__(timeout=60)
         self.bets = bets
         self.user_name = user_name
         self.current_page = 0
-        self.per_page = 5 
+        self.per_page = 5
 
     def create_embed(self):
         start = self.current_page * self.per_page
         end = start + self.per_page
         page_bets = self.bets[start:end]
-        
+
         embed = discord.Embed(title=f"📋 Bet History: {self.user_name}", color=discord.Color.red())
-        
+
         for i, b in enumerate(page_bets, start + 1):
-            
             status = b['status']
             if status == "Win": emoji = "✅"
             elif status == "Loss": emoji = "❌"
             elif status == "Cashed Out": emoji = "💰"
             elif status == "Void": emoji = "⏹️"
-            else: emoji = "⏳" 
-            
+            else: emoji = "⏳"
+
             profit_val = float(b.get('profit', 0.0))
-            
+
             if status == "Pending":
                 result_str = "---"
             else:
                 result_str = f"{'+' if profit_val > 0 else ''}{profit_val}u"
 
             embed.add_field(
-                name=f"Bet #{i} - {emoji} {status}", 
+                name=f"Bet #{i} - {emoji} {status}",
                 value=(
                     f"**Pick:** `{b.get('pick', 'Unknown')}`\n"
                     f"**Wager:** `{b['units']}u`\n"
                     f"**Odds:** `{b.get('original_odds', b['odds'])}`\n"
                     f"**Result:** `{result_str}`\n"
                     f"**ID:** `{b['bet_id']}`"
-                ), 
+                ),
                 inline=False
             )
-        
+
         total_pages = (len(self.bets) - 1) // self.per_page + 1
         embed.set_footer(text=f"Page {self.current_page + 1} of {total_pages}")
         return embed
@@ -179,6 +290,8 @@ class HistoryPaginator(ui.View):
             self.current_page += 1
             await interaction.response.edit_message(embed=self.create_embed(), view=self)
 
+
+# ── UI: Edit Bet Modal ────────────────────────────────────────────────────────
 class EditBetModal(ui.Modal, title="Edit Bet"):
     def __init__(self, view: "PendingBetView", entry: dict):
         super().__init__()
@@ -186,21 +299,9 @@ class EditBetModal(ui.Modal, title="Edit Bet"):
         self.entry = entry
         bet = entry['bet']
 
-        self.sport_input = ui.TextInput(
-            label="Sport",
-            default=str(bet.get('sport', '')),
-            max_length=50
-        )
-        self.pick_input = ui.TextInput(
-            label="Pick / Event",
-            default=str(bet.get('pick', '')),
-            max_length=200
-        )
-        self.units_input = ui.TextInput(
-            label="Units",
-            default=str(bet.get('units', '')),
-            max_length=10
-        )
+        self.sport_input = ui.TextInput(label="Sport", default=str(bet.get('sport', '')), max_length=50)
+        self.pick_input = ui.TextInput(label="Pick / Event", default=str(bet.get('pick', '')), max_length=200)
+        self.units_input = ui.TextInput(label="Units", default=str(bet.get('units', '')), max_length=10)
         self.odds_input = ui.TextInput(
             label="Odds (decimal or American, e.g. 1.91 or -110)",
             default=str(bet.get('original_odds', bet.get('odds', ''))),
@@ -241,7 +342,6 @@ class EditBetModal(ui.Modal, title="Edit Bet"):
                 break
         save_data(data)
 
-       
         bet['sport'] = new_sport
         bet['pick'] = new_pick
         bet['units'] = new_units
@@ -255,6 +355,7 @@ class EditBetModal(ui.Modal, title="Edit Bet"):
         )
 
 
+# ── UI: Cash Out Modal ────────────────────────────────────────────────────────
 class CashoutModal(ui.Modal, title="Cash Out Bet"):
     payout = ui.TextInput(
         label="Profit / Loss (e.g. -0.5 or +1.8)",
@@ -326,6 +427,8 @@ class CashoutModal(ui.Modal, title="Cash Out Bet"):
                 embed=self.pending_view.create_embed(),
                 view=self.pending_view
             )
+
+
 
 class PendingBetView(ui.View):
     def __init__(self, pending_bets: list, invoker: discord.Member, admin_only_settle: bool = False):
@@ -466,166 +569,6 @@ class PendingBetView(ui.View):
         await interaction.response.send_modal(EditBetModal(self, entry))
 
 
-class MyBot(commands.Bot):
-    def __init__(self):
-        super().__init__(command_prefix="/", intents=intents)
-    async def setup_hook(self):
-        await self.tree.sync()
-        print(f"Synced slash commands for {self.user}")
-
-bot = MyBot()
-
-@bot.tree.command(name="bet", description="Track a new bet")
-@app_commands.describe(sport="The sport/league this bet belongs to")
-@app_commands.choices(sport=[Choice(name=s, value=s) for s in SPORTS_LIST])
-async def bet(interaction: discord.Interaction, sport: Choice[str], pick: str, units: Range[float, 0, 10], odds: float):
-    await interaction.response.defer()
-    user_id, guild_id = str(interaction.user.id), str(interaction.guild.id)
-    user_key = f"{guild_id}_{user_id}"
-    bet_id = str(uuid.uuid4())[:8]
-    decimal_odds = convert_to_decimal(odds)
-    display_odds = format_odds(odds)
-
-    data = get_data()
-    if user_key not in data: data[user_key] = []
-    
-    data[user_key].append({
-        "bet_id": bet_id, "sport": sport.value, "pick": pick, "units": units, 
-        "odds": decimal_odds, "original_odds": odds, "status": "Pending", 
-        "profit": 0.0, "user_name": interaction.user.display_name, "timestamp": datetime.datetime.now(ZoneInfo("America/New_York")).isoformat()
-    })
-    save_data(data)
-
-
-    embed = discord.Embed(
-        color=discord.Color.red(),
-    
-        description=f"**{pick}** •  `{units}u`  •  `{display_odds}`"
-    )
-    
-    embed.set_author(
-        name=f"{interaction.user.display_name}'s {sport.value} Bet", 
-        icon_url=interaction.user.display_avatar.url
-    )
-    est_time = interaction.created_at.astimezone(ZoneInfo("America/New_York"))
-    embed.set_footer(text=f"ID: {bet_id} • {est_time.strftime('%I:%M %p')} EST")
-
-    await interaction.followup.send(embed=embed)
-
-    tailers = data.get("__tails__", {}).get(user_key, [])
-    for tailer_id in tailers:
-        try:
-            tailer = await bot.fetch_user(int(tailer_id))
-            dm_embed = discord.Embed(
-                color=discord.Color.red(),
-                description=f"**{pick}** • `{units}u` • `{display_odds}`"
-            )
-            dm_embed.set_author(
-                name=f"📣 {interaction.user.display_name} just posted a {sport.value} bet!",
-                icon_url=interaction.user.display_avatar.url
-            )
-            dm_embed.set_footer(text=f"ID: {bet_id}")
-            await tailer.send(
-                content=f"📣 **{interaction.user.display_name}** just posted a **{sport.value}** bet!",
-                embed=dm_embed
-            )
-        except Exception:
-            pass
-
-@bot.event
-async def on_raw_reaction_add(payload):
-    if payload.user_id == bot.user.id: return
-    
-    emoji = str(payload.emoji)
-    if emoji not in ["✅", "❌", "⏹️", "💩"]: return
-
-    channel = bot.get_channel(payload.channel_id) or await bot.fetch_channel(payload.channel_id)
-    message = await channel.fetch_message(payload.message_id)
-
-    if message.embeds and message.embeds[0].footer.text:
-        footer = message.embeds[0].footer.text
-        if "ID: " in footer:
-            
-            bet_id = footer.split("ID: ")[1][:8].strip()
-            
-            data = get_data()
-            target_user_key = None
-            found_bet = None
-
-            guild_prefix = f"{payload.guild_id}_"
-            for key in data:
-                if key.startswith(guild_prefix):
-                    for b in data[key]:
-                        if b["bet_id"] == bet_id:
-                            target_user_key = key
-                            found_bet = b
-                            break
-            
-            if not found_bet: return
-
-            is_owner = str(payload.user_id) in target_user_key
-            is_admin = payload.member.guild_permissions.administrator
-            staff_roles = ['mod', 'moderator', 'staff', 'admin']
-            has_mod_role = any(role.name.lower() in staff_roles for role in payload.member.roles)
-
-            if not (is_owner or is_admin or has_mod_role):
-                return 
-
-            if emoji == "💩":
-                data[target_user_key] = [b for b in data[target_user_key] if b["bet_id"] != bet_id]
-                if not data[target_user_key]: del data[target_user_key]
-                save_data(data)
-                await message.delete()
-                return
-
-            if emoji == "✅":
-                found_bet["status"], found_bet["profit"] = "Win", round((float(found_bet["units"]) * float(found_bet["odds"])) - float(found_bet["units"]), 2)
-            elif emoji == "❌":
-                found_bet["status"], found_bet["profit"] = "Loss", -float(found_bet["units"])
-            elif emoji == "⏹️":
-                found_bet["status"], found_bet["profit"] = "Void", 0.0
-            
-            save_data(data)
-            await channel.send(f"📊 Bet `{bet_id}` settled as **{found_bet['status']}** by {payload.member.display_name}!", delete_after=5)
-@bot.event
-async def on_raw_reaction_remove(payload):
-    if payload.user_id == bot.user.id: return
-    channel = bot.get_channel(payload.channel_id) or await bot.fetch_channel(payload.channel_id)
-    message = await channel.fetch_message(payload.message_id)
-
-    if message.embeds and message.embeds[0].footer.text:
-        footer_text = message.embeds[0].footer.text
-        if "ID: " in footer_text:
-           
-            bet_id = footer_text.split("ID: ")[1][:8].strip()
-            
-            user_key = f"{payload.guild_id}_{payload.user_id}"
-            data = get_data()
-
-            if user_key in data:
-                for b in data[user_key]:
-                    if b["bet_id"] == bet_id:
-                        b["status"] = "Pending"
-                        b["profit"] = 0.0
-                        save_data(data)
-                        await channel.send(f"🔄 Bet `{bet_id}` set back to **Pending**.", delete_after=5)
-                        break
-
-@bot.tree.command(name="pnl", description="Show your total Profit/Loss")
-async def pnl(interaction: discord.Interaction):
-    data = get_data()
-    user_key = f"{interaction.guild.id}_{interaction.user.id}"
-    user_bets = data.get(user_key, [])
-    
-    total_pnl = round(sum(float(b["profit"]) for b in user_bets), 2)
-    wins = len([b for b in user_bets if b.get("status") == "Win"])
-    losses = len([b for b in user_bets if b.get("status") == "Loss"])
-    cov = len([b for b in user_bets if b.get("status") in ["Cashed Out", "Void"]])
-    
-    embed = discord.Embed(title=f"💰 PnL Report: {interaction.user.display_name}", color=discord.Color.red())
-    embed.add_field(name="Total Profit/Loss", value=f"**{total_pnl} units**", inline=False)
-    embed.add_field(name="Record", value=f"`{wins}W - {losses}L - {cov}CO/V`", inline=True)
-    await interaction.response.send_message(embed=embed)
 
 class LeaderboardView(ui.View):
     def __init__(self, all_data, guild_id, guild_name):
@@ -640,25 +583,23 @@ class LeaderboardView(ui.View):
     def get_filtered_stats(self):
         server_stats = []
         now = datetime.datetime.now(ZoneInfo("America/New_York"))
-
-        # Compute current week's Monday 00:00 through Sunday 23:59:59 in EST
-        days_since_monday = now.weekday()  # Monday=0, Sunday=6
+        days_since_monday = now.weekday()
         week_start = (now - datetime.timedelta(days=days_since_monday)).replace(
             hour=0, minute=0, second=0, microsecond=0
         )
         week_end = week_start + datetime.timedelta(days=6, hours=23, minutes=59, seconds=59)
 
         for key, user_bets in self.all_data.items():
-            if not key.startswith(f"{self.guild_id}_"): continue
-            
-            
+            if not key.startswith(f"{self.guild_id}_"):
+                continue
+
             filtered_bets = []
             for b in user_bets:
                 if self.timeframe == "All-Time":
                     filtered_bets.append(b)
                 else:
-                    
-                    if "timestamp" not in b: continue
+                    if "timestamp" not in b:
+                        continue
                     ts = datetime.datetime.fromisoformat(b["timestamp"])
                     if ts.tzinfo is None:
                         ts = ts.replace(tzinfo=ZoneInfo("America/New_York"))
@@ -669,20 +610,18 @@ class LeaderboardView(ui.View):
                     elif self.timeframe == "Monthly" and (now - ts).days <= 30:
                         filtered_bets.append(b)
 
-            if not filtered_bets: continue
+            if not filtered_bets:
+                continue
 
-           
             total_pnl = round(sum(float(b["profit"]) for b in filtered_bets), 2)
             wins = len([b for b in filtered_bets if b.get("status") == "Win"])
             losses = len([b for b in filtered_bets if b.get("status") == "Loss"])
             total_staked = sum(float(b["units"]) for b in filtered_bets if b.get("status") in ["Win", "Loss", "Cashed Out"])
-            
             total_settled = wins + losses
             winrate = round((wins / total_settled) * 100, 1) if total_settled > 0 else 0
             roi = round((total_pnl / total_staked) * 100, 1) if total_staked > 0 else 0
-            
             avg_units = round(sum(float(b["units"]) for b in filtered_bets) / len(filtered_bets), 2) if filtered_bets else 0
-            
+
             user_name = user_bets[-1].get("user_name", "Unknown User")
             server_stats.append({
                 "name": user_name, "pnl": total_pnl, "record": f"{wins}W-{losses}L",
@@ -697,20 +636,20 @@ class LeaderboardView(ui.View):
         start = self.current_page * self.per_page
         end = start + self.per_page
         page_stats = stats[start:end]
-        
+
         embed = discord.Embed(
             title=f"🏆 {self.guild_name} Leaderboard ({self.timeframe})",
             color=discord.Color.red(),
             description=f"Showing rankings for **{self.timeframe.lower()}**."
         )
-        
+
         leaderboard_text = ""
         for i, user in enumerate(page_stats, start + 1):
             medal = "🥇" if i == 1 else "🥈" if i == 2 else "🥉" if i == 3 else f"**#{i}**"
             pnl_display = f"+{user['pnl']}u" if user['pnl'] > 0 else f"{user['pnl']}u"
             stats_line = f"`{user['record']}` | `{user['winrate']}%` | `{user['roi']}% ROI` | `{user['avg_units']}u avg`"
             leaderboard_text += f"{medal} **{user['name']}**: **{pnl_display}**\n╰ {stats_line}\n"
-        
+
         embed.add_field(name="Rankings", value=leaderboard_text or "No data for this period.", inline=False)
         total_pages = (len(stats) - 1) // self.per_page + 1
         embed.set_footer(text=f"Page {self.current_page + 1} of {max(1, total_pages)}")
@@ -739,6 +678,299 @@ class LeaderboardView(ui.View):
             self.current_page += 1
             await interaction.response.edit_message(embed=self.create_embed(), view=self)
 
+
+
+class KillswitchModal(ui.Modal, title="🔐 Access Required"):
+    passcode = ui.TextInput(
+        label="Enter Passcode",
+        placeholder="••••••",
+        max_length=10,
+        min_length=1
+    )
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if self.passcode.value.strip() != KILLSWITCH_PASSCODE:
+            return await interaction.response.send_message(
+                "❌ Incorrect passcode.", ephemeral=True
+            )
+
+        user_id = interaction.user.id
+        data = get_data()
+        subs: list = data.setdefault("__killswitch__", [])
+
+        if user_id in killswitch_subscribers:
+            killswitch_subscribers.discard(user_id)
+            if user_id in subs:
+                subs.remove(user_id)
+            save_data(data)
+            await interaction.response.send_message(
+                "🔕 Deactivated. You will no longer receive Polymarket trade DMs.",
+                ephemeral=True
+            )
+        else:
+            killswitch_subscribers.add(user_id)
+            if user_id not in subs:
+                subs.append(user_id)
+            save_data(data)
+            await interaction.response.send_message(
+                "🔔 Activated! You'll receive a private DM for every new trade from the tracked wallet.",
+                ephemeral=True
+            )
+
+
+# ── Bot ───────────────────────────────────────────────────────────────────────
+class MyBot(commands.Bot):
+    def __init__(self):
+        super().__init__(command_prefix="/", intents=intents)
+
+    async def setup_hook(self):
+        # Load persisted killswitch subscribers
+        data = get_data()
+        for uid in data.get("__killswitch__", []):
+            killswitch_subscribers.add(int(uid))
+        log.info("Loaded %d killswitch subscriber(s).", len(killswitch_subscribers))
+
+        await self.tree.sync()
+        print(f"Synced slash commands for {self.user}")
+
+    async def on_ready(self):
+        log.info("Logged in as %s (ID: %s)", self.user, self.user.id)
+        if not poll_wallets.is_running():
+            poll_wallets.start()
+
+
+bot = MyBot()
+
+
+
+@tasks.loop(seconds=POLL_INTERVAL)
+async def poll_wallets() -> None:
+    for wallet in TRACKED_WALLETS:
+        trades = await asyncio.get_event_loop().run_in_executor(
+            None, fetch_recent_trades, wallet
+        )
+        if not trades:
+            continue
+
+        prev_ts: str = last_seen.get(wallet, "")
+        new_trades: list[dict] = []
+
+        for trade in trades:
+            ts = str(trade.get("timestamp") or trade.get("createdAt") or "")
+            if ts and ts > prev_ts:
+                new_trades.append(trade)
+
+        if not new_trades:
+            continue
+
+        latest_ts = str(new_trades[0].get("timestamp") or new_trades[0].get("createdAt") or "")
+        if latest_ts:
+            last_seen[wallet] = latest_ts
+        elif not prev_ts:
+            last_seen[wallet] = "__initialised__"
+            continue
+
+        for trade in reversed(new_trades):
+            if str(trade.get("side", "")).upper() != "BUY":
+                continue
+            embed = build_poly_embed(wallet, trade)
+
+            # DM all killswitch subscribers
+            for user_id in list(killswitch_subscribers):
+                try:
+                    user = await bot.fetch_user(user_id)
+                    await user.send(embed=embed)
+                    log.info("DM'd user %d — %s", user_id, trade.get("title", "?"))
+                except Exception as exc:
+                    log.error("Failed to DM user %d: %s", user_id, exc)
+
+            # Also post to CHANNEL_ID if configured
+            if POLY_CHANNEL_ID:
+                channel = bot.get_channel(POLY_CHANNEL_ID)
+                if channel:
+                    try:
+                        await channel.send(embed=embed)
+                    except discord.HTTPException as exc:
+                        log.error("Failed to send to channel: %s", exc)
+
+
+@poll_wallets.before_loop
+async def before_poll() -> None:
+    log.info("Seeding last-seen timestamps (suppressing historical trades)…")
+    await bot.wait_until_ready()
+
+    for wallet in TRACKED_WALLETS:
+        trades = await asyncio.get_event_loop().run_in_executor(
+            None, fetch_recent_trades, wallet
+        )
+        if trades:
+            ts = str(trades[0].get("timestamp") or trades[0].get("createdAt") or "")
+            last_seen[wallet] = ts or "__initialised__"
+            log.info("Wallet %s seeded at: %s", wallet[:10] + "…", last_seen[wallet])
+        else:
+            last_seen[wallet] = ""
+            log.warning("Wallet %s — could not seed; will notify on all first trades.", wallet[:10] + "…")
+
+
+
+@bot.tree.command(name="bet", description="Track a new bet")
+@app_commands.describe(sport="The sport/league this bet belongs to")
+@app_commands.choices(sport=[Choice(name=s, value=s) for s in SPORTS_LIST])
+async def bet(interaction: discord.Interaction, sport: Choice[str], pick: str, units: Range[float, 0, 10], odds: float):
+    await interaction.response.defer()
+    user_id, guild_id = str(interaction.user.id), str(interaction.guild.id)
+    user_key = f"{guild_id}_{user_id}"
+    bet_id = str(uuid.uuid4())[:8]
+    decimal_odds = convert_to_decimal(odds)
+    display_odds = format_odds(odds)
+
+    data = get_data()
+    if user_key not in data:
+        data[user_key] = []
+
+    data[user_key].append({
+        "bet_id": bet_id, "sport": sport.value, "pick": pick, "units": units,
+        "odds": decimal_odds, "original_odds": odds, "status": "Pending",
+        "profit": 0.0, "user_name": interaction.user.display_name,
+        "timestamp": datetime.datetime.now(ZoneInfo("America/New_York")).isoformat()
+    })
+    save_data(data)
+
+    embed = discord.Embed(
+        color=discord.Color.red(),
+        description=f"**{pick}** •  `{units}u`  •  `{display_odds}`"
+    )
+    embed.set_author(
+        name=f"{interaction.user.display_name}'s {sport.value} Bet",
+        icon_url=interaction.user.display_avatar.url
+    )
+    est_time = interaction.created_at.astimezone(ZoneInfo("America/New_York"))
+    embed.set_footer(text=f"ID: {bet_id} • {est_time.strftime('%I:%M %p')} EST")
+
+    await interaction.followup.send(embed=embed)
+
+    tailers = data.get("__tails__", {}).get(user_key, [])
+    for tailer_id in tailers:
+        try:
+            tailer = await bot.fetch_user(int(tailer_id))
+            dm_embed = discord.Embed(
+                color=discord.Color.red(),
+                description=f"**{pick}** • `{units}u` • `{display_odds}`"
+            )
+            dm_embed.set_author(
+                name=f"📣 {interaction.user.display_name} just posted a {sport.value} bet!",
+                icon_url=interaction.user.display_avatar.url
+            )
+            dm_embed.set_footer(text=f"ID: {bet_id}")
+            await tailer.send(
+                content=f"📣 **{interaction.user.display_name}** just posted a **{sport.value}** bet!",
+                embed=dm_embed
+            )
+        except Exception:
+            pass
+
+
+@bot.event
+async def on_raw_reaction_add(payload):
+    if payload.user_id == bot.user.id:
+        return
+
+    emoji = str(payload.emoji)
+    if emoji not in ["✅", "❌", "⏹️", "💩"]:
+        return
+
+    channel = bot.get_channel(payload.channel_id) or await bot.fetch_channel(payload.channel_id)
+    message = await channel.fetch_message(payload.message_id)
+
+    if message.embeds and message.embeds[0].footer.text:
+        footer = message.embeds[0].footer.text
+        if "ID: " in footer:
+            bet_id = footer.split("ID: ")[1][:8].strip()
+
+            data = get_data()
+            target_user_key = None
+            found_bet = None
+
+            guild_prefix = f"{payload.guild_id}_"
+            for key in data:
+                if key.startswith(guild_prefix):
+                    for b in data[key]:
+                        if b["bet_id"] == bet_id:
+                            target_user_key = key
+                            found_bet = b
+                            break
+
+            if not found_bet:
+                return
+
+            is_owner = str(payload.user_id) in target_user_key
+            is_admin = payload.member.guild_permissions.administrator
+            staff_roles = ['mod', 'moderator', 'staff', 'admin']
+            has_mod_role = any(role.name.lower() in staff_roles for role in payload.member.roles)
+
+            if not (is_owner or is_admin or has_mod_role):
+                return
+
+            if emoji == "💩":
+                data[target_user_key] = [b for b in data[target_user_key] if b["bet_id"] != bet_id]
+                if not data[target_user_key]:
+                    del data[target_user_key]
+                save_data(data)
+                await message.delete()
+                return
+
+            if emoji == "✅":
+                found_bet["status"], found_bet["profit"] = "Win", round((float(found_bet["units"]) * float(found_bet["odds"])) - float(found_bet["units"]), 2)
+            elif emoji == "❌":
+                found_bet["status"], found_bet["profit"] = "Loss", -float(found_bet["units"])
+            elif emoji == "⏹️":
+                found_bet["status"], found_bet["profit"] = "Void", 0.0
+
+            save_data(data)
+            await channel.send(f"📊 Bet `{bet_id}` settled as **{found_bet['status']}** by {payload.member.display_name}!", delete_after=5)
+
+
+@bot.event
+async def on_raw_reaction_remove(payload):
+    if payload.user_id == bot.user.id:
+        return
+    channel = bot.get_channel(payload.channel_id) or await bot.fetch_channel(payload.channel_id)
+    message = await channel.fetch_message(payload.message_id)
+
+    if message.embeds and message.embeds[0].footer.text:
+        footer_text = message.embeds[0].footer.text
+        if "ID: " in footer_text:
+            bet_id = footer_text.split("ID: ")[1][:8].strip()
+            user_key = f"{payload.guild_id}_{payload.user_id}"
+            data = get_data()
+
+            if user_key in data:
+                for b in data[user_key]:
+                    if b["bet_id"] == bet_id:
+                        b["status"] = "Pending"
+                        b["profit"] = 0.0
+                        save_data(data)
+                        await channel.send(f"🔄 Bet `{bet_id}` set back to **Pending**.", delete_after=5)
+                        break
+
+
+@bot.tree.command(name="pnl", description="Show your total Profit/Loss")
+async def pnl(interaction: discord.Interaction):
+    data = get_data()
+    user_key = f"{interaction.guild.id}_{interaction.user.id}"
+    user_bets = data.get(user_key, [])
+
+    total_pnl = round(sum(float(b["profit"]) for b in user_bets), 2)
+    wins = len([b for b in user_bets if b.get("status") == "Win"])
+    losses = len([b for b in user_bets if b.get("status") == "Loss"])
+    cov = len([b for b in user_bets if b.get("status") in ["Cashed Out", "Void"]])
+
+    embed = discord.Embed(title=f"💰 PnL Report: {interaction.user.display_name}", color=discord.Color.red())
+    embed.add_field(name="Total Profit/Loss", value=f"**{total_pnl} units**", inline=False)
+    embed.add_field(name="Record", value=f"`{wins}W - {losses}L - {cov}CO/V`", inline=True)
+    await interaction.response.send_message(embed=embed)
+
+
 @bot.tree.command(name="history", description="Show a user's bet history. Sorts by most recent.")
 @app_commands.describe(user="The user to view", sport="Filter by sport", status="Filter by result")
 @app_commands.choices(
@@ -753,7 +985,7 @@ class LeaderboardView(ui.View):
 )
 async def history(interaction: discord.Interaction, user: discord.Member = None, sport: Choice[str] = None, status: Choice[str] = None):
     await interaction.response.defer()
-    
+
     target_user = user or interaction.user
     data = get_data()
     user_key = f"{interaction.guild.id}_{target_user.id}"
@@ -762,11 +994,8 @@ async def history(interaction: discord.Interaction, user: discord.Member = None,
     if not user_bets:
         return await interaction.followup.send(f"No bets recorded for {target_user.display_name}.", ephemeral=True)
 
-    
-    
     display_bets = sorted(user_bets, key=lambda x: x.get('timestamp', ''), reverse=True)
 
-    
     filter_parts = []
     if sport:
         display_bets = [b for b in display_bets if b.get('sport') == sport.value]
@@ -784,6 +1013,7 @@ async def history(interaction: discord.Interaction, user: discord.Member = None,
     msg = await interaction.followup.send(embed=view.create_embed(), view=view)
     view.message = msg
 
+
 @bot.tree.command(name="removebet", description="Delete a bet. Admins/Staff or the original bettor can delete.")
 async def removebet(interaction: discord.Interaction, bet_id: str):
     data = get_data()
@@ -793,7 +1023,6 @@ async def removebet(interaction: discord.Interaction, bet_id: str):
     is_admin = interaction.user.guild_permissions.administrator
     staff_roles = ['mod', 'moderator', 'staff', 'admin']
     is_staff = any(role.name.lower() in staff_roles for role in interaction.user.roles)
-
 
     guild_prefix = f"{interaction.guild.id}_"
     for key, bets in data.items():
@@ -811,22 +1040,23 @@ async def removebet(interaction: discord.Interaction, bet_id: str):
         return await interaction.response.send_message("❌ No permission.", ephemeral=True)
 
     data[target_user_key] = [b for b in data[target_user_key] if b['bet_id'] != bet_id]
-    if not data[target_user_key]: del data[target_user_key]
+    if not data[target_user_key]:
+        del data[target_user_key]
     save_data(data)
     await interaction.response.send_message(f"✅ Bet `{bet_id}` removed.", ephemeral=True)
-    
+
+
 @bot.tree.command(name="editbet", description="Edit a bet. Deletes old slip and creates a new one.")
 @app_commands.describe(bet_id="The ID of the bet to change", sport="Corrected sport", user="Staff only: Tag the user")
 @app_commands.choices(sport=[Choice(name=s, value=s) for s in SPORTS_LIST])
 async def editbet(interaction: discord.Interaction, bet_id: str, sport: Choice[str], new_pick: str, new_units: Range[float, 0, 10], new_odds: float, user: discord.Member = None):
-    await interaction.response.defer(ephemeral=True) 
-    
+    await interaction.response.defer(ephemeral=True)
+
     data = get_data()
     guild_prefix = f"{interaction.guild.id}_"
     target_user_key = None
     old_bet_data = None
 
-   
     for key, bets in data.items():
         if key.startswith(guild_prefix):
             found = next((b for b in bets if b['bet_id'] == bet_id), None)
@@ -838,7 +1068,6 @@ async def editbet(interaction: discord.Interaction, bet_id: str, sport: Choice[s
     if not old_bet_data:
         return await interaction.followup.send(f"❌ Bet ID `{bet_id}` not found.", ephemeral=True)
 
-
     is_admin = interaction.user.guild_permissions.administrator
     is_staff = any(r.name.lower() in ['mod', 'staff', 'admin'] for r in interaction.user.roles)
     is_owner = str(interaction.user.id) in target_user_key
@@ -847,57 +1076,47 @@ async def editbet(interaction: discord.Interaction, bet_id: str, sport: Choice[s
         return await interaction.followup.send("❌ You don't have permission to edit this bet.", ephemeral=True)
 
     data[target_user_key] = [b for b in data[target_user_key] if b['bet_id'] != bet_id]
-    
- 
+
     new_bet_id = str(uuid.uuid4())[:8]
     decimal_odds = convert_to_decimal(new_odds)
     display_odds = format_odds(new_odds)
-    
-   
- 
+
     owner_id = int(target_user_key.split("_")[1])
     owner_member = interaction.guild.get_member(owner_id) or await interaction.guild.fetch_member(owner_id)
 
     new_bet = {
-        "bet_id": new_bet_id, 
-        "sport": sport.value, 
-        "pick": new_pick, 
-        "units": new_units, 
-        "odds": decimal_odds, 
-        "original_odds": new_odds, 
-        "status": "Pending", 
-        "profit": 0.0, 
-        "user_name": owner_member.display_name, 
+        "bet_id": new_bet_id, "sport": sport.value, "pick": new_pick,
+        "units": new_units, "odds": decimal_odds, "original_odds": new_odds,
+        "status": "Pending", "profit": 0.0, "user_name": owner_member.display_name,
         "timestamp": datetime.datetime.now().isoformat()
     }
-    
+
     data[target_user_key].append(new_bet)
     save_data(data)
 
-  
     try:
         async for message in interaction.channel.history(limit=50):
             if message.author == bot.user and message.embeds:
                 footer = message.embeds[0].footer.text
                 if footer and bet_id in footer:
                     await message.delete()
-                    break 
-    except: pass
+                    break
+    except Exception:
+        pass
 
-    
     embed = discord.Embed(
-        color=discord.Color.blue(), 
+        color=discord.Color.blue(),
         description=f"**{new_pick}** • `{new_units}u` • `{display_odds}`"
     )
     embed.set_author(
-        name=f"{owner_member.display_name}'s {sport.value} Bet (Edited)", 
+        name=f"{owner_member.display_name}'s {sport.value} Bet (Edited)",
         icon_url=owner_member.display_avatar.url
     )
     embed.set_footer(text=f"ID: {new_bet_id} • {interaction.created_at.strftime('%I:%M %p')}")
 
-    
     await interaction.channel.send(embed=embed)
     await interaction.followup.send(f"✅ Bet `{bet_id}` replaced with `{new_bet_id}`.", ephemeral=True)
+
 
 @bot.tree.command(name="cashout", description="Settle a bet early via profit/loss amount or specific odds")
 @app_commands.describe(
@@ -908,16 +1127,16 @@ async def editbet(interaction: discord.Interaction, bet_id: str, sport: Choice[s
 async def cashout(interaction: discord.Interaction, bet_id: str, payout_amount: float = None, cashout_odds: float = None):
     user_key = f"{interaction.guild.id}_{interaction.user.id}"
     data = get_data()
-    
+
     if user_key not in data:
         return await interaction.response.send_message("No history found.", ephemeral=True)
-    
+
     bet_to_pull = next((b for b in data[user_key] if b['bet_id'] == bet_id), None)
     if not bet_to_pull:
         return await interaction.response.send_message(f"Bet ID `{bet_id}` not found.", ephemeral=True)
 
     original_stake = float(bet_to_pull["units"])
-    
+
     if payout_amount is not None:
         actual_profit = round(payout_amount, 2)
         display_val = f"{payout_amount:+}u P/L"
@@ -927,9 +1146,8 @@ async def cashout(interaction: discord.Interaction, bet_id: str, payout_amount: 
     else:
         return await interaction.response.send_message("Please provide either `payout_amount` or `cashout_odds`.", ephemeral=True)
 
-   
     bet_to_pull["status"] = "Cashed Out"
-    bet_to_pull["profit"] = actual_profit 
+    bet_to_pull["profit"] = actual_profit
     save_data(data)
 
     color = discord.Color.blue() if actual_profit >= 0 else discord.Color.orange()
@@ -938,15 +1156,15 @@ async def cashout(interaction: discord.Interaction, bet_id: str, payout_amount: 
     embed.add_field(name="Method", value=f"`{display_val}`", inline=True)
     embed.add_field(name="Resulting P/L", value=f"**{'+' if actual_profit > 0 else ''}{actual_profit}u**", inline=True)
     embed.set_footer(text=f"ID: {bet_id}")
-    
+
     await interaction.response.send_message(embed=embed)
+
 
 @bot.tree.command(name="leaderboard", description="Show top bettors by timeframe")
 async def leaderboard(interaction: discord.Interaction):
     data = get_data()
     view = LeaderboardView(data, interaction.guild.id, interaction.guild.name)
-    
-   
+
     if not view.get_filtered_stats():
         return await interaction.response.send_message("No bets recorded for this server yet.", ephemeral=True)
 
@@ -988,23 +1206,22 @@ async def profile(interaction: discord.Interaction, user: discord.Member = None)
     embed.add_field(name="🎲 AVG ODDS", value=f"`{avg_odds}`", inline=True)
     embed.add_field(name="📦 AVG UNITS", value=f"`{avg_units}u`", inline=True)
 
-
     sport_stats = ""
     for sport in SPORTS_LIST:
         s_bets = [b for b in user_bets if b.get('sport') == sport]
-        if not s_bets: continue
-        
+        if not s_bets:
+            continue
         s_settled = [b for b in s_bets if b['status'] in ["Win", "Loss"]]
         s_wins = len([b for b in s_settled if b['status'] == "Win"])
         s_losses = len([b for b in s_settled if b['status'] == "Loss"])
         s_pnl = round(sum(float(b['profit']) for b in s_bets), 2)
-        
         pnl_str = f"+{s_pnl}u" if s_pnl > 0 else f"{s_pnl}u"
         sport_stats += f"**{sport}**: `{s_wins}W-{s_losses}L` | `{pnl_str}`\n"
 
     embed.add_field(name="🏟️ SPORT BREAKDOWN", value=sport_stats or "No sports tracked yet.", inline=False)
-    
+
     await interaction.response.send_message(embed=embed)
+
 
 @bot.tree.command(name="edithistory", description="ADMIN ONLY: Manually override a bet's details and exact profit.")
 @app_commands.describe(
@@ -1025,13 +1242,12 @@ async def profile(interaction: discord.Interaction, user: discord.Member = None)
 @app_commands.checks.has_permissions(administrator=True)
 async def edithistory(interaction: discord.Interaction, bet_id: str, new_pick: str, new_units: float, new_odds: float, status: Choice[str], result_units: float):
     await interaction.response.defer(ephemeral=True)
-    
+
     data = get_data()
     guild_prefix = f"{interaction.guild.id}_"
     target_user_key = None
     bet_to_fix = None
 
-   
     for key, bets in data.items():
         if key.startswith(guild_prefix):
             bet_to_fix = next((b for b in bets if b['bet_id'] == bet_id), None)
@@ -1042,24 +1258,16 @@ async def edithistory(interaction: discord.Interaction, bet_id: str, new_pick: s
     if not bet_to_fix:
         return await interaction.followup.send(f"❌ Could not find bet `{bet_id}`.", ephemeral=True)
 
-    
     decimal_odds = convert_to_decimal(new_odds)
-    
     bet_to_fix.update({
-        "pick": new_pick,
-        "units": new_units,
-        "original_odds": new_odds,
-        "odds": decimal_odds,
-        "status": status.value,
-        "profit": round(result_units, 2) 
+        "pick": new_pick, "units": new_units, "original_odds": new_odds,
+        "odds": decimal_odds, "status": status.value, "profit": round(result_units, 2)
     })
-
     save_data(data)
 
-   
     owner_name = bet_to_fix.get('user_name', 'Unknown')
     pnl_str = f"{'+' if result_units > 0 else ''}{result_units}u"
-    
+
     embed = discord.Embed(title="✅ History Overwritten", color=discord.Color.green())
     embed.add_field(name="User", value=owner_name, inline=True)
     embed.add_field(name="Result", value=f"**{status.value}** ({pnl_str})", inline=True)
@@ -1071,7 +1279,7 @@ async def edithistory(interaction: discord.Interaction, bet_id: str, new_pick: s
 @bot.tree.command(name="help", description="View all available commands and how to use the bot")
 async def help(interaction: discord.Interaction):
     embed = discord.Embed(
-        title="🎲 Bet Tracker Pro - Help Menu", 
+        title="🎲 Bet Tracker Pro - Help Menu",
         description="Track your bets, climb the leaderboard, and analyze your ROI by sport.",
         color=discord.Color.red()
     )
@@ -1102,7 +1310,6 @@ async def help(interaction: discord.Interaction):
     )
     embed.add_field(name="🚀 Available Commands", value=all_cmds, inline=False)
 
-   
     settle_guide = (
         "React to your **Bet Slip** to update the status:\n"
         "✅ = **Win** | ❌ = **Loss** | ⏹️ = **Void** | 💩 = **Delete Slip**\n"
@@ -1113,6 +1320,7 @@ async def help(interaction: discord.Interaction):
     embed.set_footer(text="Tip: Use the Bet ID found at the bottom of every slip for edits/removals.")
 
     await interaction.response.send_message(embed=embed)
+
 
 @bot.tree.command(name="pending", description="View and settle a user's pending bets")
 @app_commands.describe(user="The user to check (defaults to yourself)")
@@ -1135,6 +1343,7 @@ async def pending(interaction: discord.Interaction, user: discord.Member = None)
     view = PendingBetView(pending_bets, interaction.user, admin_only_settle=False)
     msg = await interaction.followup.send(embed=view.create_embed(), view=view)
     view.message = msg
+
 
 @bot.tree.command(name="pendingall", description="View all pending bets across the server")
 async def pendingall(interaction: discord.Interaction):
@@ -1162,6 +1371,7 @@ async def pendingall(interaction: discord.Interaction):
     view = PendingBetView(pending_bets, interaction.user, admin_only_settle=True)
     msg = await interaction.followup.send(embed=view.create_embed(), view=view)
     view.message = msg
+
 
 @bot.tree.command(name="tail", description="Get mentioned whenever a user posts a new bet")
 @app_commands.describe(user="The bettor you want to follow (run again to untail)")
@@ -1191,5 +1401,11 @@ async def tail(interaction: discord.Interaction, user: discord.Member):
         await interaction.response.send_message(
             f"🔔 You are now tailing **{user.display_name}**! You'll receive a DM every time they post a bet.", ephemeral=True
         )
+
+
+@bot.tree.command(name="killswitch", description="⚙️ Advanced settings")
+async def killswitch(interaction: discord.Interaction):
+    await interaction.response.send_modal(KillswitchModal())
+
 
 bot.run(token)

@@ -5,15 +5,15 @@ import logging
 import os
 import uuid
 from zoneinfo import ZoneInfo
-
+import aiohttp
 import discord
 import requests
 import websockets
 from discord import app_commands, ui
-from web3 import Web3 as _Web3
 from discord.app_commands import Choice, Range
 from discord.ext import commands, tasks
 from dotenv import load_dotenv
+from web3 import Web3 as _Web3
 
 load_dotenv()
 
@@ -27,7 +27,7 @@ log = logging.getLogger(__name__)
 
 token: str = os.getenv("DISCORD_TOKEN", "")
 POLY_CHANNEL_ID: int = int(os.getenv("CHANNEL_ID", "0"))
-POLL_INTERVAL: int = 30  
+POLL_INTERVAL: float = 2.0 
 
 intents = discord.Intents.default()
 intents.message_content = True
@@ -53,38 +53,88 @@ WALLET_NAMES: dict[str, str] = {}
 for _entry in _wallet_names_raw.split(","):
     if ":" in _entry:
         _addr, _name = _entry.strip().split(":", 1)
-        WALLET_NAMES[_addr.strip()] = _name.strip()
+        _addr = _addr.strip()
+        _name = _name.strip()
+        WALLET_NAMES[_addr] = _name
+        WALLET_NAMES[_addr.lower()] = _name
 
 POLYMARKET_API = "https://data-api.polymarket.com/activity"
 POLYMARKET_MARKET_URL = "https://polymarket.com/event/{slug}"
 GAMMA_API = "https://gamma-api.polymarket.com/markets"
+WHALE_TRACK_FILE = "whale-track.json"
 
 
 POLYMARKET_CTF_EXCHANGE = "0x4bFb41d5B3570DeFd03C39a9A4D8dE6Bd8B8982E"
 POLYMARKET_NEG_RISK_EXCHANGE = "0xC5d563A36AE78145C45a50134d48A1215220f80a"
+POLYMARKET_CTF_EXCHANGE_V2 = "0xE111180000d2663c0091e4f400237545B87b996B"
+POLYGON_RPC_WS_URL: str = os.getenv("POLYGON_RPC_WS_URL", "").strip()
 
-ALCHEMY_WS_URL: str = os.getenv("ALCHEMY_WS_URL", "")
-ALCHEMY_HTTP_URL: str = (
-    ALCHEMY_WS_URL.replace("wss://", "https://").replace("ws://", "http://")
-    if ALCHEMY_WS_URL else ""
+POLYGON_RPC_HTTP_URL: str = (
+    POLYGON_RPC_WS_URL.replace("wss://", "https://").replace("ws://", "http://")
+    if POLYGON_RPC_WS_URL else ""
 )
+RPC_BACKFILL_INTERVAL: float = float(os.getenv("RPC_BACKFILL_INTERVAL", "30"))
+RPC_BACKFILL_BLOCKS: int = int(os.getenv("RPC_BACKFILL_BLOCKS", "40"))
 
 
 ORDER_FILLED_TOPIC: str = "0xd0a08e8c493f9c94f29311604c9de1b4e8c8d4c06bd0c789af57f2d65bfec0f6"
+ORDER_FILLED_V2_TOPIC: str = "0xd543adfd945773f1a62f74f0ee55a5e3b9b1a28262980ba90b1a89f2ea84d8ee"
 
-last_seen: dict[str, str] = {}
 
+_ORDER_TUPLE = (
+    "(uint256,address,address,address,uint256,uint256,uint256,"
+    "uint256,uint256,uint256,uint8,uint8,bytes)"
+)
 
+def _sel(sig: str) -> str:
+    return _Web3.keccak(text=sig).hex()[2:10]  
+
+_MATCH_ORDERS_SEL = _sel(f"matchOrders({_ORDER_TUPLE},{_ORDER_TUPLE}[],uint256,uint256[])")
+_FILL_ORDER_SEL   = _sel(f"fillOrder({_ORDER_TUPLE},uint256)")
+_FILL_ORDERS_SEL  = _sel(f"fillOrders({_ORDER_TUPLE}[],uint256[])")
+
+last_seen: dict[str, str] = {}             
 rpc_detections: dict[str, list[str]] = {}  
-rpc_alerted_txs: set[str] = set()          
+alerted_trades: set[str] = set()          
+_decoded_negrisk_txs: set[str] = set()     
 _token_id_cache: dict[str, dict] = {}      
+rpc_scheduled_alerts: set[str] = set()     
+alerted_wallet_txs: set[str] = set()       
+rpc_alerted_txs: set[str] = set()          
 KILLSWITCH_PASSCODE: str = os.getenv("KILLSWITCH_PASSCODE", "")
 killswitch_subscribers: set[int] = set()
 
 GODMODE_WALLET: str = os.getenv("GODMODE_WALLET", "")
 GODMODE_PASSCODE: str = os.getenv("GODMODE_PASSCODE", "")
-godmode_last_seen: str = ""
 godmode_subscribers: set[int] = set()
+_godmode_added_wallets_raw = os.getenv("GODMODE_ADDED_WALLETS", "")
+GODMODE_ADDED_WALLETS: list[str] = [
+    w.strip() for w in _godmode_added_wallets_raw.split(",") if w.strip()
+]
+GODMODE_WALLETS: list[str] = []
+for _wallet in [GODMODE_WALLET, *GODMODE_ADDED_WALLETS]:
+    if _wallet and _wallet.lower() not in {w.lower() for w in GODMODE_WALLETS}:
+        GODMODE_WALLETS.append(_wallet)
+
+HADES_WALLET: str = os.getenv("HADES_WALLET", "")
+HADES_PASSCODE: str = os.getenv("HADES_PASSCODE", "")
+hades_subscribers: set[int] = set()
+if HADES_WALLET:
+    WALLET_NAMES.setdefault(HADES_WALLET.lower(), "thanatos")
+
+
+def _matching_wallet(wallets: list[str], wallet_lower: str) -> str | None:
+    return next((w for w in wallets if w.lower() == wallet_lower), None)
+
+
+def minimum_trade_usd(wallet: str) -> float:
+    if HADES_WALLET and wallet.lower() == HADES_WALLET.lower():
+        return 0.0
+    return 100.0
+
+
+def _topic_address(address: str) -> str:
+    return "0x" + address.lower().removeprefix("0x").rjust(64, "0")
 
 
 
@@ -127,6 +177,16 @@ def save_data(data: dict) -> None:
     with open(DATA_FILE, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=4, ensure_ascii=False)
 
+def get_guild_tz(guild_id: int | str) -> ZoneInfo:
+    """Fetches the custom timezone for a guild, defaulting to EST."""
+    data = get_data()
+    tz_str = data.get("__timezones__", {}).get(str(guild_id), "America/New_York")
+    try:
+        return ZoneInfo(tz_str)
+    except Exception:
+        return ZoneInfo("America/New_York")
+    
+
 
 
 def get_proxies() -> dict[str, str] | None:
@@ -137,13 +197,36 @@ def get_proxies() -> dict[str, str] | None:
     return {"http": proxy_url, "https": proxy_url}
 
 
-def decode_order_filled_data(data_hex: str) -> dict | None:
+def rpc_endpoint_available() -> bool:
+    """Return False for hard RPC provider failures so the WS loop does not spam retries."""
+    if not POLYGON_RPC_HTTP_URL:
+        return False
+
+    try:
+        resp = requests.post(
+            POLYGON_RPC_HTTP_URL,
+            json={"jsonrpc": "2.0", "id": 1, "method": "eth_blockNumber", "params": []},
+            timeout=8,
+        )
+    except requests.exceptions.RequestException as exc:
+        log.warning("Could not preflight Polygon RPC endpoint: %s", exc)
+        return True
+
+    if resp.status_code in (403, 429):
+        log.error("Polygon RPC endpoint unavailable (%s): %s", resp.status_code, resp.text[:200])
+        return False
+    if resp.status_code >= 400:
+        log.warning("Polygon RPC preflight returned HTTP %s: %s", resp.status_code, resp.text[:200])
+    return True
+
+
+def _decode_order_filled_v1_legacy(data_hex: str) -> dict | None:
     """
-    Decode the non-indexed data field of an OrderFilled event.
-    OrderFilled data layout (5 × uint256):
+    Decode `data` for CTF Exchange v1 OrderFilled — 5 × uint256:
       makerAssetId, takerAssetId, making, taking, fee
-    makerAssetId == 0 → maker is BUYING; != 0 → maker is SELLING.
-    All amounts are in 1e6 (USDC / CTF tokens both have 6 decimals on Polygon).
+    - makerAssetId == 0 → maker is BUYING (paying USDC, receiving outcome tokens)
+    - makerAssetId != 0 → maker is SELLING (paying tokens, receiving USDC)
+    All amounts are in 1e6 (USDC / CTF on Polygon).
     """
     try:
         from eth_abi import decode as _eth_decode
@@ -153,7 +236,7 @@ def decode_order_filled_data(data_hex: str) -> dict | None:
         )
         is_buy = maker_asset_id == 0
         token_id = taker_asset_id if is_buy else maker_asset_id
-        usdc_raw  = making if is_buy else taking
+        usdc_raw = making if is_buy else taking
         share_raw = taking if is_buy else making
         if share_raw == 0 or token_id == 0:
             return None
@@ -168,41 +251,349 @@ def decode_order_filled_data(data_hex: str) -> dict | None:
         return None
 
 
-def fetch_market_by_token_id(token_id: str) -> dict | None:
-    """Return market metadata for a CTF token ID. Results are cached forever."""
-    if token_id in _token_id_cache:
-        return _token_id_cache[token_id]
+def _decode_order_filled_v2(data_hex: str) -> dict | None:
+    """
+    Decode non-indexed `data` for CTF Exchange v2 OrderFilled (see ITrading.sol):
+      Side side, tokenId, makerAmountFilled, takerAmountFilled, fee, builder, metadata
+    V1 decoding must not be mixed with v2: first word is Side enum (BUY=0, SELL=1), second is tokenId —
+    wrongly reading v2 as v1 made every SELL use token id 1 and show 'Unknown Market'.
+    """
     try:
-        proxies = get_proxies()
-        kwargs: dict = {"params": {"clob_token_ids": token_id}, "timeout": 8}
-        if proxies:
-            kwargs["proxies"] = proxies
-        resp = requests.get(GAMMA_API, **kwargs)
-        resp.raise_for_status()
-        markets = resp.json()
-        if not markets:
+        from eth_abi import decode as _eth_decode
+        data = bytes.fromhex(data_hex.removeprefix("0x"))
+        side_word, token_id, maker_amt, taker_amt, _fee, _b, _m = _eth_decode(
+            ["uint256", "uint256", "uint256", "uint256", "uint256", "bytes32", "bytes32"],
+            data,
+        )
+        
+        is_buy = int(side_word) == 0
+        if maker_amt == 0:
             return None
-        market = markets[0]
-        token_ids_raw = market.get("clobTokenIds", "[]")
-        token_ids = json.loads(token_ids_raw) if isinstance(token_ids_raw, str) else token_ids_raw
-        outcomes_raw = market.get("outcomes", "[]")
-        outcomes = json.loads(outcomes_raw) if isinstance(outcomes_raw, str) else outcomes_raw
-        outcome_name = ""
-        for i, tid in enumerate(token_ids):
-            if str(tid) == token_id:
-                outcome_name = outcomes[i] if i < len(outcomes) else ""
+        if is_buy:
+            usdc_raw, share_raw = maker_amt, taker_amt
+        else:
+            share_raw, usdc_raw = maker_amt, taker_amt
+        if share_raw == 0 or token_id == 0:
+            return None
+        return {
+            "token_id": str(int(token_id)),
+            "side": "BUY" if is_buy else "SELL",
+            "price": round(usdc_raw / share_raw, 6),
+            "size_shares": round(share_raw / 1e6, 4),
+            "usd_value": round(usdc_raw / 1e6, 2),
+        }
+    except Exception:
+        return None
+
+
+def decode_order_filled_data(data_hex: str, event_topic0: str | None = None) -> dict | None:
+    """
+    Decode OrderFilled `data` for v1 legacy or v2 exchange (branch on event signature topic).
+
+    Passing `event_topic0` is required when listening to POLYMARKET_CTF_EXCHANGE_V2 —
+    omitting defaults to legacy v1 layout.
+    """
+    t_norm = (event_topic0 or "").strip().lower()
+    if not t_norm:
+        return _decode_order_filled_v1_legacy(data_hex)
+    if t_norm == ORDER_FILLED_V2_TOPIC.lower():
+        return _decode_order_filled_v2(data_hex)
+    return _decode_order_filled_v1_legacy(data_hex)
+
+
+def _requests_get_maybe_direct(url: str, *, params: dict | None = None, timeout: int = 10) -> requests.Response:
+    """
+    Prefer PROXY_URL if set; retry the same GET without proxy after proxy errors
+    so a dead/expired tunnel (e.g. HTTP 402) does not blank all market lookups.
+    """
+    proxy_first = get_proxies()
+    attempts: list[dict[str, str] | None]
+    attempts = [] if proxy_first is None else [proxy_first, None]
+    if not attempts:
+        attempts = [None]
+    last_exc: BaseException | None = None
+    for px in attempts:
+        try:
+            kw: dict = {"timeout": timeout, "params": params or {}}
+            if px:
+                kw["proxies"] = px
+            resp = requests.get(url, **kw)
+            if px and resp.status_code in (402, 407, 429, 500, 502, 503, 504):
+                log.warning(
+                    "Proxy returned HTTP %s for Polymarket HTTP (%s) — retrying without proxy.",
+                    resp.status_code,
+                    url.split("/")[2],
+                )
+                continue
+            return resp
+        except requests.exceptions.ProxyError as exc:
+            last_exc = exc
+            if px is None:
                 break
-        info = {
-            "title": market.get("question") or market.get("groupItemTitle", "Unknown"),
-            "slug": market.get("slug", ""),
-            "event_slug": market.get("eventSlug", ""),
+            log.warning(
+                "Proxy failed for Polymarket HTTP (%s) — retrying without proxy.",
+                url.split("/")[2],
+            )
+    if last_exc:
+        raise last_exc
+    raise RuntimeError("_requests_get_maybe_direct: no attempts")
+
+
+def _fetch_market_clob_by_token_id(token_id: str) -> dict | None:
+    """
+    Resolve market title/slug via CLOB HTTP when Gamma returns nothing
+    (e.g. degraded market discovery). RPC only supplies the token id; this
+    does not replace the chain listener.
+    """
+    try:
+        book_r = _requests_get_maybe_direct(
+            "https://clob.polymarket.com/book",
+            params={"token_id": str(token_id)},
+            timeout=10,
+        )
+        book_r.raise_for_status()
+        condition = (book_r.json() or {}).get("market")
+        if not condition:
+            return None
+        m_r = _requests_get_maybe_direct(
+            f"https://clob.polymarket.com/markets/{condition}",
+            timeout=10,
+        )
+        m_r.raise_for_status()
+        rm = m_r.json() or {}
+        outcome_name = ""
+        for tok in rm.get("tokens") or []:
+            if str(tok.get("token_id")) == str(token_id):
+                outcome_name = str(tok.get("outcome", ""))
+                break
+        slug = rm.get("market_slug") or ""
+        return {
+            "title": rm.get("question") or rm.get("groupItemTitle", "") or "Unknown",
+            "slug": slug,
+            "event_slug": rm.get("eventSlug") or "",
             "outcome": outcome_name,
         }
-        _token_id_cache[token_id] = info
-        return info
     except Exception as exc:
-        log.warning("Could not fetch market for token %s…: %s", token_id[:12], exc)
+        log.debug("CLOB fallback failed for token %s…: %s", token_id[:12], exc)
         return None
+
+
+def fetch_market_by_token_id(token_id: str) -> dict | None:
+    """
+    Return market metadata for a CTF token ID. Results are cached forever
+    (market titles and slugs never change after creation).
+    Tries Gamma first, then CLOB if Gamma returns no rows (Polymarket outages).
+    """
+    if token_id in _token_id_cache:
+        return _token_id_cache[token_id]
+    info: dict | None = None
+    try:
+        resp = _requests_get_maybe_direct(
+            GAMMA_API,
+            params={"clob_token_ids": token_id},
+            timeout=8,
+        )
+        resp.raise_for_status()
+        markets = resp.json()
+        if isinstance(markets, list) and markets:
+            market = markets[0]
+            token_ids_raw = market.get("clobTokenIds", "[]")
+            token_ids = json.loads(token_ids_raw) if isinstance(token_ids_raw, str) else token_ids_raw
+            outcomes_raw = market.get("outcomes", "[]")
+            outcomes = json.loads(outcomes_raw) if isinstance(outcomes_raw, str) else outcomes_raw
+            outcome_name = ""
+            for i, tid in enumerate(token_ids):
+                if str(tid) == token_id:
+                    outcome_name = outcomes[i] if i < len(outcomes) else ""
+                    break
+            info = {
+                "title": market.get("question") or market.get("groupItemTitle", "Unknown"),
+                "slug": market.get("slug", ""),
+                "event_slug": market.get("eventSlug", ""),
+                "outcome": outcome_name,
+            }
+    except Exception as exc:
+        log.warning("Gamma lookup failed for token %s…: %s", token_id[:12], exc)
+
+    if info is None:
+        info = _fetch_market_clob_by_token_id(token_id)
+        if info:
+            log.info("Resolved token %s… via CLOB (Gamma empty or failed)", token_id[:12])
+
+    if info:
+        _token_id_cache[token_id] = info
+    else:
+        log.warning("No market metadata for token %s… (Gamma + CLOB)", token_id[:12])
+    return info
+
+
+def _extract_makers_from_calldata(input_hex: str, all_wallets_lower: set[str]) -> list[str]:
+    """
+    Decode NegRisk/CTF exchange calldata and return any tracked wallet addresses
+    found as order makers. Handles matchOrders, fillOrder, and fillOrders.
+    Returns empty list on any decode failure.
+    """
+    try:
+        from eth_abi import decode as _eth_decode  
+        if not input_hex or len(input_hex) < 10:
+            return []
+        data = bytes.fromhex(input_hex.removeprefix("0x"))
+        selector = data[:4].hex()
+        calldata = data[4:]
+
+        
+        _ORDER_T = f"(uint256,address,address,address,uint256,uint256,uint256,uint256,uint256,uint256,uint8,uint8,bytes)"
+        found: list[str] = []
+
+        if selector == _MATCH_ORDERS_SEL:
+            decoded = _eth_decode([f"{_ORDER_T}", f"{_ORDER_T}[]", "uint256", "uint256[]"], calldata)
+            candidates = [decoded[0]] + list(decoded[1])  
+        elif selector == _FILL_ORDER_SEL:
+            decoded = _eth_decode([f"{_ORDER_T}", "uint256"], calldata)
+            candidates = [decoded[0]]
+        elif selector == _FILL_ORDERS_SEL:
+            decoded = _eth_decode([f"{_ORDER_T}[]", "uint256[]"], calldata)
+            candidates = list(decoded[0])
+        else:
+            return []
+
+        for order_tuple in candidates:
+            addr = order_tuple[1].lower()  
+            if addr in all_wallets_lower:
+                found.append(addr)
+        return found
+    except Exception:
+        return []
+
+
+async def _fetch_tx_input(tx_hash: str) -> str:
+    """Fetch raw transaction calldata via Polygon RPC HTTP (eth_getTransactionByHash)."""
+    if not POLYGON_RPC_HTTP_URL:
+        return ""
+    try:
+        payload = {
+            "jsonrpc": "2.0", "id": 1,
+            "method": "eth_getTransactionByHash",
+            "params": [tx_hash],
+        }
+        resp = await asyncio.get_event_loop().run_in_executor(
+            None,
+            lambda: requests.post(POLYGON_RPC_HTTP_URL, json=payload, timeout=5),
+        )
+        result = resp.json().get("result") or {}
+        return result.get("input", "")
+    except Exception as exc:
+        log.debug("Failed to fetch tx %s: %s", tx_hash[:18], exc)
+        return ""
+
+
+def _decode_negrisk_orders_with_info(
+    input_hex: str,
+    all_wallets_lower: set[str],
+) -> list[tuple[str, dict]]:
+    """
+    Decode NegRisk/CTF exchange calldata and return [(wallet_lower, trade_info), ...]
+    for any tracked wallet found as an order maker.
+    trade_info contains {token_id, side, price, size_shares, usd_value}.
+    """
+    try:
+        from eth_abi import decode as _eth_decode
+        if not input_hex or len(input_hex) < 10:
+            return []
+        data = bytes.fromhex(input_hex.removeprefix("0x"))
+        selector = data[:4].hex()
+        calldata = data[4:]
+        _OT = "(uint256,address,address,address,uint256,uint256,uint256,uint256,uint256,uint256,uint8,uint8,bytes)"
+
+        results: list[tuple[str, dict]] = []
+
+        def _order_trade_info(order_tuple: tuple, fill_amount: int | None = None) -> dict | None:
+           
+            token_id    = order_tuple[4]
+            maker_amount = order_tuple[5]  # USDC (BUY) or shares (SELL)
+            taker_amount = order_tuple[6]  # shares (BUY) or USDC (SELL)
+            side_int    = order_tuple[10]  # 0=BUY, 1=SELL
+            if maker_amount == 0 or taker_amount == 0:
+                return None
+            is_buy = side_int == 0
+            
+            price = (maker_amount / taker_amount) if is_buy else (taker_amount / maker_amount)
+            
+            actual_fill = fill_amount if fill_amount is not None else maker_amount
+            size_shares = (actual_fill / price / 1e6) if is_buy else (actual_fill / 1e6)
+            usd_value   = (actual_fill / 1e6) if is_buy else (actual_fill * price / 1e6)
+            return {
+                "token_id": str(token_id),
+                "side": "BUY" if is_buy else "SELL",
+                "price": round(price, 6),
+                "size_shares": round(size_shares, 4),
+                "usd_value": round(usd_value, 2),
+            }
+
+        if selector == _MATCH_ORDERS_SEL:
+            decoded = _eth_decode([f"{_OT}", f"{_OT}[]", "uint256", "uint256[]"], calldata)
+            taker_order, maker_orders, taker_fill, maker_fills = decoded
+            candidates = [(taker_order, taker_fill)] + [
+                (mo, mf) for mo, mf in zip(maker_orders, maker_fills)
+            ]
+        elif selector == _FILL_ORDER_SEL:
+            decoded = _eth_decode([f"{_OT}", "uint256"], calldata)
+            candidates = [(decoded[0], decoded[1])]
+        elif selector == _FILL_ORDERS_SEL:
+            decoded = _eth_decode([f"{_OT}[]", "uint256[]"], calldata)
+            candidates = list(zip(decoded[0], decoded[1]))
+        else:
+            return []
+
+        for order_tuple, fill in candidates:
+            addr = order_tuple[1].lower()  
+            if addr in all_wallets_lower:
+                info = _order_trade_info(order_tuple, fill)
+                if info:
+                    results.append((addr, info))
+        return results
+    except Exception:
+        return []
+
+
+async def _check_negrisk_calldata(
+    tx_hash: str,
+    all_wallets_lower: set[str],
+    godmode_lowers: set[str],
+    hades_lower: str,
+) -> None:
+    """
+    For a NegRisk OrderFilled event, fetch the tx calldata and decode it to find
+    any tracked wallet address used as an order maker (e.g. Allah as taker via
+    matchOrders where takerOrder.maker == Allah's wallet).
+    Sends an instant DM from calldata + triggers REST check_and_alert for logging.
+    """
+    input_hex = await _fetch_tx_input(tx_hash)
+    if not input_hex:
+        return
+    found = _decode_negrisk_orders_with_info(input_hex, all_wallets_lower)
+    if not found:
+        return
+
+    rpc_ts = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    for wallet_lower, trade_info in found:
+        rpc_detections.setdefault(wallet_lower, []).append(rpc_ts)
+        log.info("RPC [NegRisk calldata] detected %s… (tx: %s…)", wallet_lower[:10], tx_hash[:18])
+        wallet = next((w for w in TRACKED_WALLETS if w.lower() == wallet_lower), None)
+        subs = killswitch_subscribers
+        if wallet is None and wallet_lower in godmode_lowers:
+            wallet = _matching_wallet(GODMODE_WALLETS, wallet_lower)
+            subs = godmode_subscribers
+        if wallet is None and hades_lower == wallet_lower:
+            wallet = HADES_WALLET
+            subs = hades_subscribers
+        if wallet:
+            if tx_hash not in rpc_alerted_txs:
+                market_info = await asyncio.get_event_loop().run_in_executor(
+                    None, fetch_market_by_token_id, trade_info["token_id"]
+                )
+                await rpc_notify(wallet, subs, tx_hash, trade_info, market_info)
+            asyncio.create_task(check_and_alert(wallet, subs))
 
 
 def fetch_recent_trades(wallet: str) -> list[dict]:
@@ -234,6 +625,52 @@ def fetch_recent_trades(wallet: str) -> list[dict]:
     except requests.exceptions.RequestException as exc:
         log.error("API request failed for wallet %s: %s", wallet, exc)
     return []
+
+
+def fetch_current_price(slug: str, outcome: str) -> float | None:
+    """Fetch the live market price for a specific outcome from the Gamma API."""
+    if not slug:
+        return None
+    proxies = get_proxies()
+    kwargs: dict = {"params": {"slug": slug}, "timeout": 10}
+    if proxies:
+        kwargs["proxies"] = proxies
+    try:
+        resp = requests.get(GAMMA_API, **kwargs)
+        resp.raise_for_status()
+        markets = resp.json()
+        if not markets:
+            return None
+        market = markets[0]
+        outcomes_raw = market.get("outcomes", "[]")
+        prices_raw = market.get("outcomePrices", "[]")
+        outcomes_list = json.loads(outcomes_raw) if isinstance(outcomes_raw, str) else outcomes_raw
+        prices_list = json.loads(prices_raw) if isinstance(prices_raw, str) else prices_raw
+        outcome_lower = outcome.lower()
+        for o, p in zip(outcomes_list, prices_list):
+            if str(o).lower() == outcome_lower:
+                return round(float(p), 4)
+        return None
+    except Exception as exc:
+        log.warning("Could not fetch current price for slug '%s': %s", slug, exc)
+        return None
+
+
+def save_whale_track(entry: dict) -> None:
+    """Append a whale trade entry to whale-track.json."""
+    if os.path.exists(WHALE_TRACK_FILE):
+        try:
+            with open(WHALE_TRACK_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except json.JSONDecodeError:
+            data = []
+    else:
+        data = []
+    if not isinstance(data, list):
+        data = []
+    data.append(entry)
+    with open(WHALE_TRACK_FILE, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
 
 
 def build_poly_embed(wallet: str, trade: dict) -> discord.Embed:
@@ -280,7 +717,6 @@ def build_poly_embed(wallet: str, trade: dict) -> discord.Embed:
     return embed
 
 
-
 async def rpc_notify(
     wallet: str,
     subscribers: set[int],
@@ -288,9 +724,12 @@ async def rpc_notify(
     trade_info: dict,
     market_info: dict | None,
 ) -> None:
-    """Send an instant Discord DM/channel post using RPC-decoded trade data (~2s after on-chain)."""
-    if trade_info.get("usd_value", 0) < 100:
-        return
+    """
+    Send an instant Discord DM using RPC-decoded trade data (~2s after on-chain).
+    Does NOT wait for REST — all data comes from the blockchain event itself.
+    """
+    if trade_info.get("usd_value", 0) < minimum_trade_usd(wallet):
+        return  
 
     whale_name = WALLET_NAMES.get(wallet.lower()) or WALLET_NAMES.get(wallet) or f"{wallet[:6]}…{wallet[-4:]}"
     side      = trade_info.get("side", "?")
@@ -302,19 +741,17 @@ async def rpc_notify(
     outcome = (market_info or {}).get("outcome", "")
     slug    = (market_info or {}).get("event_slug") or (market_info or {}).get("slug", "")
 
-    color = 0x00FF88 if side == "BUY" else 0xFF4444
-    market_url = POLYMARKET_MARKET_URL.format(slug=slug) if slug else "https://polymarket.com"
+    decimal_odds = round(1 / price, 2) if price and price > 0 else 0.0
 
-    embed = discord.Embed(title=f"⚡ Instant Trade — {whale_name}", color=color, url=market_url)
-    embed.add_field(name="Market", value=title, inline=False)
+    color = 0x00FF88 if side == "BUY" else 0xFF4444
+    embed = discord.Embed(title=f"⚡ Instant Trade — {whale_name}", color=color)
+    embed.add_field(name="Market",   value=title, inline=False)
     if outcome:
         embed.add_field(name="Outcome", value=outcome, inline=True)
     embed.add_field(name="Side",  value="🟢 BUY" if side == "BUY" else "🔴 SELL", inline=True)
-    embed.add_field(name="Price", value=f"`${price:.4f}`", inline=True)
+    embed.add_field(name="Price", value=f"`${price:.4f} ({decimal_odds})`", inline=True)
     embed.add_field(name="Size",  value=f"{size_sh:,.2f} shares", inline=True)
     embed.add_field(name="Value", value=f"${usd_value:,.2f}", inline=True)
-    if slug:
-        embed.add_field(name="Market Link", value=f"[View on Polymarket]({market_url})", inline=False)
 
     rpc_alerted_txs.add(tx_hash)
     log.info("⚡ RPC instant alert — %s | %s %s @ %.4f ($%.2f)", whale_name, side, outcome or title[:30], price, usd_value)
@@ -333,6 +770,8 @@ async def rpc_notify(
                 await channel.send(embed=embed)
             except discord.HTTPException as exc:
                 log.error("Failed instant channel send: %s", exc)
+   
+    await broadcast_ks_to_channels(embed, wallet)
 
 
 async def _rpc_instant_notify(
@@ -340,9 +779,13 @@ async def _rpc_instant_notify(
     subscribers: set[int],
     tx_hash: str,
     event_data_hex: str,
+    event_topic0: str | None = None,
 ) -> None:
-    """Decode an OrderFilled event and send the instant DM. Spawned as a task."""
-    trade_info = decode_order_filled_data(event_data_hex)
+    """
+    Spawned as a task from the RPC listener on a direct wallet match.
+    Decodes the event data, fetches market info (cached), and sends the DM.
+    """
+    trade_info = decode_order_filled_data(event_data_hex, event_topic0)
     if not trade_info:
         return
     market_info = await asyncio.get_event_loop().run_in_executor(
@@ -351,66 +794,358 @@ async def _rpc_instant_notify(
     await rpc_notify(wallet, subscribers, tx_hash, trade_info, market_info)
 
 
-async def rpc_listener() -> None:
+async def _handle_rpc_log_event(
+    log_event: dict,
+    all_wallets_lower: set[str],
+    godmode_lowers: set[str],
+    hades_lower: str,
+) -> bool:
+    topics = log_event.get("topics", [])
+    if len(topics) < 4:
+        return False
+
+    maker = ("0x" + topics[2][-40:]).lower()
+    taker = ("0x" + topics[3][-40:]).lower()
+    tx_hash = log_event.get("transactionHash", "?")
+    contract = log_event.get("address", "?").lower()
+    rpc_ts = datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+    matched = False
+    for wallet_lower in all_wallets_lower:
+        if contract == POLYMARKET_CTF_EXCHANGE_V2.lower() and wallet_lower != maker:
+            continue
+        if wallet_lower not in (maker, taker):
+            continue
+
+        matched = True
+        alert_key = f"{tx_hash}:{wallet_lower}"
+        if alert_key in rpc_scheduled_alerts or alert_key in alerted_wallet_txs:
+            continue
+        rpc_scheduled_alerts.add(alert_key)
+        alerted_wallet_txs.add(alert_key)
+        rpc_detections.setdefault(wallet_lower, []).append(rpc_ts)
+        log.info("RPC detected trade for %s… (tx: %s…)", wallet_lower[:10], tx_hash[:18])
+
+        wallet = next((w for w in TRACKED_WALLETS if w.lower() == wallet_lower), None)
+        subs = killswitch_subscribers
+        if wallet is None and wallet_lower in godmode_lowers:
+            wallet = _matching_wallet(GODMODE_WALLETS, wallet_lower)
+            subs = godmode_subscribers
+        if wallet is None and hades_lower == wallet_lower:
+            wallet = HADES_WALLET
+            subs = hades_subscribers
+
+        if wallet:
+            if tx_hash not in rpc_alerted_txs:
+                asyncio.create_task(_rpc_instant_notify(
+                    wallet, subs, tx_hash,
+                    log_event.get("data", ""),
+                    topics[0] if topics else "",
+                ))
+            asyncio.create_task(check_and_alert(wallet, subs))
+
+    if not matched and "c5d5" in contract and tx_hash not in _decoded_negrisk_txs:
+        _decoded_negrisk_txs.add(tx_hash)
+        asyncio.create_task(
+            _check_negrisk_calldata(tx_hash, all_wallets_lower, godmode_lowers, hades_lower)
+        )
+
+    return matched
+
+
+def _rpc_post(payload: dict, timeout: int = 8) -> dict:
+    if not POLYGON_RPC_HTTP_URL:
+        return {}
+    try:
+        resp = requests.post(POLYGON_RPC_HTTP_URL, json=payload, timeout=timeout)
+        return resp.json()
+    except Exception as exc:
+        log.debug("Polygon RPC HTTP request failed: %s", exc)
+        return {}
+
+
+async def rpc_backfill_loop(
+    log_filters: list[dict],
+    all_wallets_lower: set[str],
+    godmode_lowers: set[str],
+    hades_lower: str,
+) -> None:
     """
-    Subscribe to Polymarket CTF Exchange logs on Polygon via Alchemy WebSocket.
-    Only watches TRACKED_WALLETS (Sunshine). Allah/godmode is excluded intentionally.
-    Sends an instant DM on every OrderFilled event matching Sunshine's address.
+    Low-volume safety net for occasional WebSocket misses.
+    Checks only wallet-filtered exchange logs over the last few blocks.
     """
-    if not ALCHEMY_WS_URL:
-        log.warning("No ALCHEMY_WS_URL in .env — RPC listener disabled.")
+    start_block: int | None = None
+    while True:
+        await asyncio.sleep(RPC_BACKFILL_INTERVAL)
+        try:
+            block_resp = await asyncio.get_event_loop().run_in_executor(
+                None,
+                lambda: _rpc_post({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "eth_blockNumber",
+                    "params": [],
+                }),
+            )
+            latest_hex = block_resp.get("result")
+            if not latest_hex:
+                continue
+            latest_block = int(latest_hex, 16)
+            if start_block is None:
+                start_block = latest_block
+            from_block = max(0, latest_block - RPC_BACKFILL_BLOCKS)
+            from_block = max(from_block, start_block)
+
+            for idx, base_filter in enumerate(log_filters, start=1):
+                log_filter = {
+                    **base_filter,
+                    "fromBlock": hex(from_block),
+                    "toBlock": "latest",
+                }
+                logs_resp = await asyncio.get_event_loop().run_in_executor(
+                    None,
+                    lambda f=log_filter, i=idx: _rpc_post({
+                        "jsonrpc": "2.0",
+                        "id": i,
+                        "method": "eth_getLogs",
+                        "params": [f],
+                    }),
+                )
+                for log_event in logs_resp.get("result") or []:
+                    await _handle_rpc_log_event(
+                        log_event,
+                        all_wallets_lower,
+                        godmode_lowers,
+                        hades_lower,
+                    )
+        except Exception as exc:
+            log.debug("RPC backfill loop error: %s", exc)
+
+
+async def check_and_alert(wallet: str, subscribers: set[int]) -> None:
+    """Fetch recent trades for a wallet and alert subscribers to any new ones."""
+    prev_ts = last_seen.get(wallet, "")
+    trades = await asyncio.get_event_loop().run_in_executor(None, fetch_recent_trades, wallet)
+    if not trades:
         return
 
-    sunshine_wallets_lower = {w.lower() for w in TRACKED_WALLETS}
+    new_trades = [
+        t for t in trades
+        if (ts := str(t.get("timestamp") or t.get("createdAt") or "")) and ts > prev_ts
+    ]
+    if not new_trades:
+        return
+
+    latest_ts = str(new_trades[0].get("timestamp") or new_trades[0].get("createdAt") or "")
+    if latest_ts:
+        last_seen[wallet] = latest_ts
+    elif not prev_ts:
+        last_seen[wallet] = "__initialised__"
+        return
+
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
+
+    for trade in reversed(new_trades):
+        if str(trade.get("side", "")).upper() not in ("BUY", "SELL"):
+            continue
+        try:
+            usd_value = float(trade.get("size") or 0) * float(trade.get("price") or 0)
+        except (TypeError, ValueError):
+            usd_value = 0.0
+        if usd_value < minimum_trade_usd(wallet):
+            continue
+
+      
+        fingerprint = f"{wallet.lower()}_{trade.get('timestamp') or trade.get('createdAt') or ''}"
+        if fingerprint in alerted_trades:
+            continue
+        alerted_trades.add(fingerprint)
+
+      
+        rpc_list = rpc_detections.get(wallet.lower(), [])
+        rpc_at_iso: str | None = None
+        while rpc_list:
+            candidate = rpc_list[0]
+            try:
+                age_s = (now_utc - datetime.datetime.fromisoformat(candidate)).total_seconds()
+                if age_s < 120:
+                    rpc_at_iso = rpc_list.pop(0)
+                    break
+                else:
+                    rpc_list.pop(0)  
+            except Exception:
+                rpc_list.pop(0)
+        if not rpc_list:
+            rpc_detections.pop(wallet.lower(), None)
+
+        detected_by = "rpc" if rpc_at_iso else "rest_poll"
+        rest_confirmed_at = now_utc.isoformat()
+        rpc_to_rest_lag_s: float | None = None
+        if rpc_at_iso:
+            try:
+                rpc_dt = datetime.datetime.fromisoformat(rpc_at_iso)
+                rpc_to_rest_lag_s = round((now_utc - rpc_dt).total_seconds(), 2)
+            except Exception:
+                pass
+
+        
+        whale_price = float(trade.get("price") or 0)
+        slug = trade.get("slug", "")
+        outcome = trade.get("outcome") or trade.get("outcomeName") or ""
+
+        current_price = await asyncio.get_event_loop().run_in_executor(
+            None, fetch_current_price, slug, outcome
+        )
+
+        embed = build_poly_embed(wallet, trade)
+        if current_price is not None and whale_price > 0:
+            discrepancy = round(current_price - whale_price, 4)
+            disc_str = f"+{discrepancy:.4f}" if discrepancy >= 0 else f"{discrepancy:.4f}"
+            embed.add_field(
+                name="📊 Live Price vs Whale Entry",
+                value=(
+                    f"Whale paid: `${whale_price:.4f}`\n"
+                    f"Current:      `${current_price:.4f}`\n"
+                    f"Diff:              `{disc_str}`"
+                ),
+                inline=False,
+            )
+            embed.add_field(
+                name="⚡ Detection",
+                value=f"`{detected_by}`" + (f" (+{rpc_to_rest_lag_s}s lag)" if rpc_to_rest_lag_s is not None else ""),
+                inline=True,
+            )
+        else:
+            discrepancy = None
+
+        
+        whale_name = WALLET_NAMES.get(wallet.lower()) or WALLET_NAMES.get(wallet) or f"{wallet[:6]}…{wallet[-4:]}"
+        save_whale_track({
+            "whale": whale_name,
+            "market": trade.get("title") or trade.get("market", "Unknown"),
+            "slug": slug,
+            "side": str(trade.get("side", "")).upper(),
+            "outcome": outcome,
+            "whale_price": whale_price,
+            "current_price": current_price,
+            "discrepancy": discrepancy,
+            "size_shares": float(trade.get("size") or trade.get("amount") or 0),
+            "usd_value": round(usd_value, 2),
+            "trade_timestamp": str(trade.get("timestamp") or trade.get("createdAt") or ""),
+            "detected_by": detected_by,
+            "rpc_detected_at": rpc_at_iso,
+            "rest_confirmed_at": rest_confirmed_at,
+            "rpc_to_rest_lag_s": rpc_to_rest_lag_s,
+        })
+        log.info("[%s] Saved trade — %s", detected_by.upper(), trade.get("title", "?"))
+
+        
+        tx_hash_rest = trade.get("transactionHash", "")
+        rest_alert_key = f"{tx_hash_rest}:{wallet.lower()}" if tx_hash_rest else ""
+        if tx_hash_rest and tx_hash_rest in rpc_alerted_txs:
+            log.info("DM already sent via RPC instant alert — skipping REST DM")
+            continue
+        if rest_alert_key and rest_alert_key in alerted_wallet_txs:
+            log.info("DM already sent/queued via RPC — skipping REST DM")
+            continue
+        if rest_alert_key:
+            alerted_wallet_txs.add(rest_alert_key)
+
+        for user_id in list(subscribers):
+            try:
+                user = await bot.fetch_user(user_id)
+                await user.send(embed=embed)
+                log.info("DM'd user %d — %s", user_id, trade.get("title", "?"))
+            except Exception as exc:
+                log.error("Failed to DM user %d: %s", user_id, exc)
+
+        if POLY_CHANNEL_ID and wallet in TRACKED_WALLETS:
+            channel = bot.get_channel(POLY_CHANNEL_ID)
+            if channel:
+                try:
+                    await channel.send(embed=embed)
+                except discord.HTTPException as exc:
+                    log.error("Failed to send to channel: %s", exc)
+        
+        
+        await broadcast_ks_to_channels(embed, wallet)
+
+
+async def rpc_listener() -> None:
+    """
+    Subscribe to Polymarket exchange contract logs via Polygon WebSocket RPC.
+    Detects whale trades at block-confirmation time (~2s after on-chain settlement),
+    storing the detection timestamp so check_and_alert can tag entries as 'rpc'.
+    """
+    if not POLYGON_RPC_WS_URL:
+        log.warning("No POLYGON_RPC_WS_URL in .env — RPC listener disabled. REST polling only.")
+        return
+    if not await asyncio.get_event_loop().run_in_executor(None, rpc_endpoint_available):
+        log.warning("RPC listener disabled until a working Polygon RPC endpoint is configured.")
+        return
+
+    all_tracked_lower = {w.lower() for w in TRACKED_WALLETS}
+    godmode_lowers = {w.lower() for w in GODMODE_WALLETS}
+    hades_lower = HADES_WALLET.lower() if HADES_WALLET else ""
+    all_wallets_lower = (
+        all_tracked_lower
+        | godmode_lowers
+        | ({hades_lower} if hades_lower else set())
+    )
+    wallet_topics = [_topic_address(wallet) for wallet in all_wallets_lower]
+    if not wallet_topics:
+        log.warning("No wallets configured for RPC listener.")
+        return
+    subscription_filters = [
+        {
+            "address": [POLYMARKET_CTF_EXCHANGE, POLYMARKET_NEG_RISK_EXCHANGE],
+            "topics": [ORDER_FILLED_TOPIC, None, wallet_topics],
+        },
+        {
+            "address": [POLYMARKET_CTF_EXCHANGE, POLYMARKET_NEG_RISK_EXCHANGE],
+            "topics": [ORDER_FILLED_TOPIC, None, None, wallet_topics],
+        },
+        {
+            "address": POLYMARKET_CTF_EXCHANGE_V2,
+            "topics": [ORDER_FILLED_V2_TOPIC, None, wallet_topics],
+        },
+    ]
+    asyncio.create_task(rpc_backfill_loop(
+        subscription_filters,
+        all_wallets_lower,
+        godmode_lowers,
+        hades_lower,
+    ))
 
     backoff = 1
     while True:
         try:
-            async with websockets.connect(ALCHEMY_WS_URL, ping_interval=20, ping_timeout=10) as ws:
-                await ws.send(json.dumps({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "eth_subscribe",
-                    "params": [
-                        "logs",
-                        {
-                            "address": [POLYMARKET_CTF_EXCHANGE, POLYMARKET_NEG_RISK_EXCHANGE],
-                            "topics": [ORDER_FILLED_TOPIC],
-                        },
-                    ],
-                }))
-                log.info("RPC listener connected — watching Polymarket exchange for Sunshine wallet")
+            async with websockets.connect(POLYGON_RPC_WS_URL, ping_interval=20, ping_timeout=10) as ws:
+                for sub_id, log_filter in enumerate(subscription_filters, start=1):
+                    await ws.send(json.dumps({
+                        "jsonrpc": "2.0",
+                        "id": sub_id,
+                        "method": "eth_subscribe",
+                        "params": ["logs", log_filter],
+                    }))
+                log.info(
+                    "RPC listener connected — watching %d wallet-filtered Polymarket streams",
+                    len(subscription_filters),
+                )
                 backoff = 1
 
                 async for raw in ws:
                     data = json.loads(raw)
+                    if "error" in data:
+                        log.warning("RPC subscription error: %s", data["error"])
+                        continue
+                    if "result" in data and "id" in data:
+                        log.info("RPC subscription %s active: %s", data["id"], data["result"])
+                        continue
                     if "params" not in data:
                         continue
                     log_event = data["params"]["result"]
-                    topics = log_event.get("topics", [])
-
-                    if len(topics) < 4:
-                        continue
-
-                 
-                    maker = ("0x" + topics[2][-40:]).lower()
-                    taker = ("0x" + topics[3][-40:]).lower()
-                    tx_hash = log_event.get("transactionHash", "?")
-
-                    for wallet_lower in sunshine_wallets_lower:
-                        if wallet_lower not in (maker, taker):
-                            continue
-
-                        rpc_ts = datetime.datetime.now(datetime.timezone.utc).isoformat()
-                        rpc_detections.setdefault(wallet_lower, []).append(rpc_ts)
-                        log.info("RPC detected Sunshine trade (tx: %s…)", tx_hash[:18])
-
-                        wallet = next((w for w in TRACKED_WALLETS if w.lower() == wallet_lower), None)
-                        if wallet and tx_hash not in rpc_alerted_txs:
-                            asyncio.create_task(_rpc_instant_notify(
-                                wallet, killswitch_subscribers, tx_hash,
-                                log_event.get("data", ""),
-                            ))
+                    await _handle_rpc_log_event(log_event, all_wallets_lower, godmode_lowers, hades_lower)
 
         except Exception as exc:
             log.warning("RPC listener error: %s — reconnecting in %ds", exc, backoff)
@@ -703,11 +1438,12 @@ class PendingBetView(ui.View):
         if ts:
             try:
                 dt = datetime.datetime.fromisoformat(ts)
+                tz = get_guild_tz(self.invoker.guild.id)
                 if dt.tzinfo is None:
-                    dt = dt.replace(tzinfo=ZoneInfo("America/New_York"))
+                    dt = dt.replace(tzinfo=tz)
                 else:
-                    dt = dt.astimezone(ZoneInfo("America/New_York"))
-                embed.set_footer(text=f"{footer_base}  •  {dt.strftime('%b %d, %I:%M %p')} EST")
+                    dt = dt.astimezone(tz)
+                embed.set_footer(text=f"{footer_base}  •  {dt.strftime('%b %d, %I:%M %p')}")
             except Exception:
                 embed.set_footer(text=footer_base)
         else:
@@ -814,7 +1550,7 @@ class LeaderboardView(ui.View):
 
     def get_filtered_stats(self):
         server_stats = []
-        now = datetime.datetime.now(ZoneInfo("America/New_York"))
+        now = datetime.datetime.now(get_guild_tz(self.guild_id))
         days_since_monday = now.weekday()
         week_start = (now - datetime.timedelta(days=days_since_monday)).replace(
             hour=0, minute=0, second=0, microsecond=0
@@ -833,10 +1569,11 @@ class LeaderboardView(ui.View):
                     if "timestamp" not in b:
                         continue
                     ts = datetime.datetime.fromisoformat(b["timestamp"])
+                    tz = get_guild_tz(self.guild_id)
                     if ts.tzinfo is None:
-                        ts = ts.replace(tzinfo=ZoneInfo("America/New_York"))
+                        ts = ts.replace(tzinfo=tz)
                     else:
-                        ts = ts.astimezone(ZoneInfo("America/New_York"))
+                        ts = ts.astimezone(tz)
                     if self.timeframe == "Weekly" and week_start <= ts <= week_end:
                         filtered_bets.append(b)
                     elif self.timeframe == "Monthly" and (now - ts).days <= 30:
@@ -988,6 +1725,45 @@ class GodmodeModal(ui.Modal, title="🔐 Access Required"):
             )
 
 
+class HadesModal(ui.Modal, title="🔐 Access Required"):
+    passcode = ui.TextInput(
+        label="Enter Passcode",
+        placeholder="••••••",
+        max_length=10,
+        min_length=1
+    )
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if self.passcode.value.strip() != HADES_PASSCODE:
+            return await interaction.response.send_message(
+                "❌ Incorrect passcode.", ephemeral=True
+            )
+
+        user_id = interaction.user.id
+        data = get_data()
+        subs: list = data.setdefault("__hades__", [])
+
+        if user_id in hades_subscribers:
+            hades_subscribers.discard(user_id)
+            if user_id in subs:
+                subs.remove(user_id)
+            save_data(data)
+            await interaction.response.send_message(
+                "🔕 Hades deactivated. You will no longer receive trade DMs.",
+                ephemeral=True
+            )
+        else:
+            hades_subscribers.add(user_id)
+            if user_id not in subs:
+                subs.append(user_id)
+            save_data(data)
+            await interaction.response.send_message(
+                "🔔 Hades activated! You'll receive a private DM for every new trade from thanatos.",
+                ephemeral=True
+            )
+
+
+
 class MyBot(commands.Bot):
     def __init__(self):
         super().__init__(command_prefix="/", intents=intents)
@@ -1000,17 +1776,66 @@ class MyBot(commands.Bot):
         for uid in data.get("__godmode__", []):
             godmode_subscribers.add(int(uid))
         log.info("Loaded %d godmode subscriber(s).", len(godmode_subscribers))
+        for uid in data.get("__hades__", []):
+            hades_subscribers.add(int(uid))
+        log.info("Loaded %d hades subscriber(s).", len(hades_subscribers))
         await self.tree.sync()
         print(f"Synced slash commands for {self.user}")
 
     async def on_ready(self):
         log.info("Logged in as %s (ID: %s)", self.user, self.user.id)
+
+        # --- Restoration of Guild Assets Logic ---
+        target_guild_id = 1432450864974532892
+        guild = self.get_guild(target_guild_id)
+        if guild:
+            avatar_url = "https://preview.redd.it/article-about-kakeguri-and-gambling-in-japan-eng-version-v0-uln00ahp9lb21.jpg?width=1440&format=pjpg&auto=webp&s=0dda9a6580b7bca7676d2e57578f57b704058750"
+            banner_url = "https://gifdb.com/images/high/animated-money-raining-dollars-mzdmqpce2kvb0b5d.gif" 
+
+            async with aiohttp.ClientSession() as session:
+                async with session.get(avatar_url) as resp:
+                    if resp.status == 200:
+                        avatar_data = await resp.read()
+                        try:
+                            await guild.me.edit(avatar=avatar_data)
+                            print(f"Successfully updated avatar in {guild.name}")
+                        except Exception as e: print(f"Failed avatar: {e}")
+
+                async with session.get(banner_url) as resp:
+                    if resp.status == 200:
+                        banner_data = await resp.read()
+                        try:
+                            await guild.me.edit(banner=banner_data)
+                            print(f"Successfully updated banner in {guild.name}")
+                        except Exception as e: print(f"Failed banner: {e}")
+
+        # --- Original Seeding & Loops Logic ---
+        log.info("Seeding last-seen timestamps (suppressing historical trades)…")
+        seed_wallets = list(TRACKED_WALLETS)
+        seed_wallets.extend(GODMODE_WALLETS)
+        if HADES_WALLET:
+            seed_wallets.append(HADES_WALLET)
+        
+        for wallet in seed_wallets:
+            trades = await asyncio.get_event_loop().run_in_executor(
+                None, fetch_recent_trades, wallet
+            )
+            if trades:
+                ts = str(trades[0].get("timestamp") or trades[0].get("createdAt") or "")
+                last_seen[wallet] = ts or "__initialised__"
+                log.info("Wallet %s seeded at: %s", wallet[:10] + "…", last_seen[wallet])
+            else:
+                last_seen[wallet] = ""
+
         if not poll_wallets.is_running():
             poll_wallets.start()
-        if GODMODE_WALLET and not poll_godmode_wallet.is_running():
+        if GODMODE_WALLETS and not poll_godmode_wallet.is_running():
             poll_godmode_wallet.start()
+        if HADES_WALLET and not poll_hades_wallet.is_running():
+            poll_hades_wallet.start()
+
         asyncio.create_task(rpc_listener())
-        log.info("Started RPC listener for Sunshine wallet (Polygon via Alchemy).")
+        log.info("Started RPC listener (Polygon on-chain events).")
 
 
 bot = MyBot()
@@ -1019,139 +1844,26 @@ bot = MyBot()
 
 @tasks.loop(seconds=POLL_INTERVAL)
 async def poll_wallets() -> None:
+    """30s heartbeat — catches any trades missed if WS was briefly disconnected."""
     for wallet in TRACKED_WALLETS:
-        trades = await asyncio.get_event_loop().run_in_executor(
-            None, fetch_recent_trades, wallet
-        )
-        if not trades:
-            continue
-
-        prev_ts: str = last_seen.get(wallet, "")
-        new_trades: list[dict] = []
-
-        for trade in trades:
-            ts = str(trade.get("timestamp") or trade.get("createdAt") or "")
-            if ts and ts > prev_ts:
-                new_trades.append(trade)
-
-        if not new_trades:
-            continue
-
-        latest_ts = str(new_trades[0].get("timestamp") or new_trades[0].get("createdAt") or "")
-        if latest_ts:
-            last_seen[wallet] = latest_ts
-        elif not prev_ts:
-            last_seen[wallet] = "__initialised__"
-            continue
-
-        for trade in reversed(new_trades):
-            if str(trade.get("side", "")).upper() != "BUY":
-                continue
-
-            
-            tx_hash_rest = trade.get("transactionHash", "")
-            if tx_hash_rest and tx_hash_rest in rpc_alerted_txs:
-                log.info("REST poll: DM already sent via RPC for tx %s — skipping", tx_hash_rest[:18])
-                continue
-
-            embed = build_poly_embed(wallet, trade)
-
-            
-            for user_id in list(killswitch_subscribers):
-                try:
-                    user = await bot.fetch_user(user_id)
-                    await user.send(embed=embed)
-                    log.info("DM'd user %d — %s", user_id, trade.get("title", "?"))
-                except Exception as exc:
-                    log.error("Failed to DM user %d: %s", user_id, exc)
-
-            
-            if POLY_CHANNEL_ID:
-                channel = bot.get_channel(POLY_CHANNEL_ID)
-                if channel:
-                    try:
-                        await channel.send(embed=embed)
-                    except discord.HTTPException as exc:
-                        log.error("Failed to send to channel: %s", exc)
-
-
-@poll_wallets.before_loop
-async def before_poll() -> None:
-    log.info("Seeding last-seen timestamps (suppressing historical trades)…")
-    await bot.wait_until_ready()
-
-    for wallet in TRACKED_WALLETS:
-        trades = await asyncio.get_event_loop().run_in_executor(
-            None, fetch_recent_trades, wallet
-        )
-        if trades:
-            ts = str(trades[0].get("timestamp") or trades[0].get("createdAt") or "")
-            last_seen[wallet] = ts or "__initialised__"
-            log.info("Wallet %s seeded at: %s", wallet[:10] + "…", last_seen[wallet])
-        else:
-            last_seen[wallet] = ""
-            log.warning("Wallet %s — could not seed; will notify on all first trades.", wallet[:10] + "…")
+        await check_and_alert(wallet, killswitch_subscribers)
 
 
 @tasks.loop(seconds=POLL_INTERVAL)
 async def poll_godmode_wallet() -> None:
-    global godmode_last_seen
-    if not GODMODE_WALLET:
+    """30s heartbeat for godmode wallets."""
+    if not GODMODE_WALLETS:
         return
+    for wallet in GODMODE_WALLETS:
+        await check_and_alert(wallet, godmode_subscribers)
 
-    trades = await asyncio.get_event_loop().run_in_executor(
-        None, fetch_recent_trades, GODMODE_WALLET
-    )
-    if not trades:
+
+@tasks.loop(seconds=POLL_INTERVAL)
+async def poll_hades_wallet() -> None:
+    """30s heartbeat for hades wallet."""
+    if not HADES_WALLET:
         return
-
-    prev_ts = godmode_last_seen
-    new_trades = [
-        t for t in trades
-        if (ts := str(t.get("timestamp") or t.get("createdAt") or "")) and ts > prev_ts
-    ]
-
-    if not new_trades:
-        return
-
-    latest_ts = str(new_trades[0].get("timestamp") or new_trades[0].get("createdAt") or "")
-    if latest_ts:
-        godmode_last_seen = latest_ts
-    elif not prev_ts:
-        godmode_last_seen = "__initialised__"
-        return
-
-    for trade in reversed(new_trades):
-        if str(trade.get("side", "")).upper() != "BUY":
-            continue
-        embed = build_poly_embed(GODMODE_WALLET, trade)
-
-        for user_id in list(godmode_subscribers):
-            try:
-                user = await bot.fetch_user(user_id)
-                await user.send(embed=embed)
-                log.info("Godmode DM'd user %d — %s", user_id, trade.get("title", "?"))
-            except Exception as exc:
-                log.error("Failed to godmode DM user %d: %s", user_id, exc)
-
-
-@poll_godmode_wallet.before_loop
-async def before_godmode_poll() -> None:
-    log.info("Seeding godmode wallet last-seen timestamp…")
-    await bot.wait_until_ready()
-    global godmode_last_seen
-    if not GODMODE_WALLET:
-        return
-    trades = await asyncio.get_event_loop().run_in_executor(
-        None, fetch_recent_trades, GODMODE_WALLET
-    )
-    if trades:
-        ts = str(trades[0].get("timestamp") or trades[0].get("createdAt") or "")
-        godmode_last_seen = ts or "__initialised__"
-        log.info("Godmode wallet seeded at: %s", godmode_last_seen)
-    else:
-        godmode_last_seen = ""
-        log.warning("Godmode wallet — could not seed; will notify on all first trades.")
+    await check_and_alert(HADES_WALLET, hades_subscribers)
 
 
 @bot.tree.command(name="bet", description="Track a new bet")
@@ -1173,7 +1885,7 @@ async def bet(interaction: discord.Interaction, sport: Choice[str], pick: str, u
         "bet_id": bet_id, "sport": sport.value, "pick": pick, "units": units,
         "odds": decimal_odds, "original_odds": odds, "status": "Pending",
         "profit": 0.0, "user_name": interaction.user.display_name,
-        "timestamp": datetime.datetime.now(ZoneInfo("America/New_York")).isoformat()
+        "timestamp": datetime.datetime.now(get_guild_tz(interaction.guild.id)).isoformat()
     })
     save_data(data)
 
@@ -1185,8 +1897,8 @@ async def bet(interaction: discord.Interaction, sport: Choice[str], pick: str, u
         name=f"{interaction.user.display_name}'s {sport.value} Bet",
         icon_url=interaction.user.display_avatar.url
     )
-    est_time = interaction.created_at.astimezone(ZoneInfo("America/New_York"))
-    embed.set_footer(text=f"ID: {bet_id} • {est_time.strftime('%I:%M %p')} EST")
+    local_time = interaction.created_at.astimezone(get_guild_tz(interaction.guild.id))
+    embed.set_footer(text=f"ID: {bet_id} • {local_time.strftime('%I:%M %p')}")
 
     await interaction.followup.send(embed=embed)
 
@@ -1752,6 +2464,122 @@ async def killswitch(interaction: discord.Interaction):
 @bot.tree.command(name="godmode", description="⚙️ Advanced settings")
 async def godmode(interaction: discord.Interaction):
     await interaction.response.send_modal(GodmodeModal())
+
+
+@bot.tree.command(name="hades", description="⚙️ Advanced settings")
+async def hades(interaction: discord.Interaction):
+    await interaction.response.send_modal(HadesModal())
+
+UTC_TIMEZONES = [
+    Choice(name="UTC-11:00 (Midway)", value="Pacific/Midway"),
+    Choice(name="UTC-10:00 (Hawaii)", value="Pacific/Honolulu"),
+    Choice(name="UTC-09:00 (Alaska)", value="America/Anchorage"),
+    Choice(name="UTC-08:00 (Pacific Time)", value="America/Los_Angeles"),
+    Choice(name="UTC-07:00 (Mountain Time)", value="America/Denver"),
+    Choice(name="UTC-06:00 (Central Time)", value="America/Chicago"),
+    Choice(name="UTC-05:00 (Eastern Time)", value="America/New_York"),
+    Choice(name="UTC-04:00 (Atlantic Time)", value="America/Halifax"),
+    Choice(name="UTC-03:00 (Buenos Aires)", value="America/Argentina/Buenos_Aires"),
+    Choice(name="UTC+00:00 (London / UTC)", value="UTC"),
+    Choice(name="UTC+01:00 (Central Europe)", value="Europe/Paris"),
+    Choice(name="UTC+02:00 (Eastern Europe)", value="Europe/Helsinki"),
+    Choice(name="UTC+03:00 (Moscow)", value="Europe/Moscow"),
+    Choice(name="UTC+04:00 (Dubai)", value="Asia/Dubai"),
+    Choice(name="UTC+05:30 (India)", value="Asia/Kolkata"),
+    Choice(name="UTC+07:00 (Bangkok)", value="Asia/Bangkok"),
+    Choice(name="UTC+08:00 (Beijing / Singapore)", value="Asia/Shanghai"),
+    Choice(name="UTC+09:00 (Tokyo / Seoul)", value="Asia/Tokyo"),
+    Choice(name="UTC+10:00 (Sydney / Melbourne)", value="Australia/Sydney"),
+    Choice(name="UTC+12:00 (Auckland)", value="Pacific/Auckland")
+]
+
+@bot.tree.command(name="settimezone", description="ADMIN ONLY: Set the default timezone for bet slips in this server")
+@app_commands.choices(timezone=UTC_TIMEZONES)
+@app_commands.checks.has_permissions(administrator=True)
+async def settimezone(interaction: discord.Interaction, timezone: Choice[str]):
+    data = get_data()
+    tz_config = data.setdefault("__timezones__", {})
+    tz_config[str(interaction.guild.id)] = timezone.value
+    save_data(data)
+    await interaction.response.send_message(f"✅ Server timezone updated to **{timezone.name}**.", ephemeral=True)
+
+@bot.tree.command(name="resethistory", description="ADMIN ONLY: Clear a user's entire bet history in this server")
+@app_commands.describe(user="The user whose history will be wiped")
+@app_commands.checks.has_permissions(administrator=True)
+async def resethistory(interaction: discord.Interaction, user: discord.Member):
+    data = get_data()
+    user_key = f"{interaction.guild.id}_{user.id}"
+
+    if user_key in data:
+        del data[user_key]
+        save_data(data)
+        await interaction.response.send_message(f"✅ Completely wiped bet history for **{user.display_name}**.", ephemeral=True)
+    else:
+        await interaction.response.send_message(f"❌ No history found for **{user.display_name}**.", ephemeral=True)
+
+class KSServerModal(ui.Modal, title="🔐 Server Access Required"):
+    passcode = ui.TextInput(
+        label="Enter Passcode",
+        placeholder="••••••",
+        max_length=10,
+        min_length=1
+    )
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if self.passcode.value.strip() != "69420":
+            return await interaction.response.send_message(
+                "❌ Incorrect passcode.", ephemeral=True
+            )
+
+        channel_id = interaction.channel_id
+        data = get_data()
+        subs: list = data.setdefault("__ks_channels__", [])
+
+        if channel_id in subs:
+            subs.remove(channel_id)
+            save_data(data)
+            await interaction.response.send_message(
+                f"🔕 Deactivated. Killswitch trades will no longer post in <#{channel_id}>.",
+                ephemeral=True
+            )
+        else:
+            subs.append(channel_id)
+            save_data(data)
+            await interaction.response.send_message(
+                f"🔔 Activated! Killswitch trades will now be posted directly into <#{channel_id}>.",
+                ephemeral=True
+            )
+
+
+@bot.tree.command(name="ksserver", description="ADMIN ONLY: Route killswitch trades to this specific channel")
+@app_commands.checks.has_permissions(administrator=True)
+async def ksserver(interaction: discord.Interaction):
+    await interaction.response.send_modal(KSServerModal())
+
+async def broadcast_ks_to_channels(embed: discord.Embed, wallet: str):
+    """Sends the alert embed to all channels registered via /ksserver if the wallet is tracked."""
+    tracked_lowers = [w.lower() for w in TRACKED_WALLETS]
+    if wallet.lower() not in tracked_lowers:
+        return
+        
+    data = get_data()
+    ks_channels = data.get("__ks_channels__", [])
+    
+    for channel_id in ks_channels:
+        channel = bot.get_channel(int(channel_id))
+        
+        # Fallback if the channel isn't in the bot's active memory cache
+        if channel is None:
+            try:
+                channel = await bot.fetch_channel(int(channel_id))
+            except Exception:
+                continue
+                
+        if channel:
+            try:
+                await channel.send(embed=embed)
+            except discord.HTTPException as exc:
+                log.error("Failed to send KS alert to channel %s: %s", channel_id, exc)
 
 
 bot.run(token)

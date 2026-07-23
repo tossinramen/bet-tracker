@@ -14,6 +14,8 @@ from discord.app_commands import Choice, Range
 from discord.ext import commands, tasks
 from dotenv import load_dotenv
 from web3 import Web3 as _Web3
+import concurrent.futures
+import traceback
 
 load_dotenv()
 
@@ -21,6 +23,7 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
     datefmt="%Y-%m-%d %H:%M:%S",
+    handlers=[logging.StreamHandler()] 
 )
 log = logging.getLogger(__name__)
 
@@ -34,14 +37,41 @@ intents.message_content = True
 intents.members = True
 intents.reactions = True
 
+
+
+
+TELEGRAM_BOT_TOKEN: str = os.getenv("TELEGRAM_BOT_TOKEN", "")
+TELEGRAM_CHAT_ID: str = os.getenv("TELEGRAM_CHAT_ID", "")
+TARGET_GUILD_ID: int = int(os.getenv("TARGET_GUILD_ID", "502028081121329153"))
+
+async def send_to_telegram(text: str):
+    """Fires a formatted HTML message to the designated Telegram group."""
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        return
+        
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    payload = {
+        "chat_id": TELEGRAM_CHAT_ID,
+        "text": text,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True
+    }
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.post(url, json=payload) as resp:
+                if resp.status != 200:
+                    log.error(f"Telegram API Error: {await resp.text()}")
+    except Exception as e:
+        log.error(f"Failed to send to Telegram: {e}")
+
 DATA_FILE = "bets.json"
 
 SPORTS_LIST = [
-    "League", "Basketball", "CS2", "Val", "Dota", "Tennis", "MMA",
+    "League", "Basketball", "CS2", "Val", "Dota", "American Football", "Tennis", "MMA",
     "Cricket", "Baseball", "Soccer", "Hockey", "Kalshi/Poly Trades",
     "COD", "Table Tennis", "Badminton", "Volleyball", "Rugby",
-    "Boxing", "Darts", "Snooker", "Electronic Sports", "Mixed Parlay",
-    "Golf", "Rainbow 6"
+    "Boxing", "Darts", "Electronic Sports", "Mixed Parlay",
+    "Golf", "Rainbow 6", "Other"
 ]
 
 
@@ -120,7 +150,7 @@ HADES_WALLET: str = os.getenv("HADES_WALLET", "")
 HADES_PASSCODE: str = os.getenv("HADES_PASSCODE", "")
 hades_subscribers: set[int] = set()
 if HADES_WALLET:
-    WALLET_NAMES.setdefault(HADES_WALLET.lower(), "thanatos")
+    WALLET_NAMES.setdefault(HADES_WALLET.lower(), "karlanthonytowns")
 
 
 def _matching_wallet(wallets: list[str], wallet_lower: str) -> str | None:
@@ -128,8 +158,7 @@ def _matching_wallet(wallets: list[str], wallet_lower: str) -> str | None:
 
 
 def minimum_trade_usd(wallet: str) -> float:
-    if HADES_WALLET and wallet.lower() == HADES_WALLET.lower():
-        return 0.0
+   
     return 100.0
 
 
@@ -302,41 +331,14 @@ def decode_order_filled_data(data_hex: str, event_topic0: str | None = None) -> 
 
 
 def _requests_get_maybe_direct(url: str, *, params: dict | None = None, timeout: int = 10) -> requests.Response:
-    """
-    Prefer PROXY_URL if set; retry the same GET without proxy after proxy errors
-    so a dead/expired tunnel (e.g. HTTP 402) does not blank all market lookups.
-    """
-    proxy_first = get_proxies()
-    attempts: list[dict[str, str] | None]
-    attempts = [] if proxy_first is None else [proxy_first, None]
-    if not attempts:
-        attempts = [None]
-    last_exc: BaseException | None = None
-    for px in attempts:
-        try:
-            kw: dict = {"timeout": timeout, "params": params or {}}
-            if px:
-                kw["proxies"] = px
-            resp = requests.get(url, **kw)
-            if px and resp.status_code in (402, 407, 429, 500, 502, 503, 504):
-                log.warning(
-                    "Proxy returned HTTP %s for Polymarket HTTP (%s) — retrying without proxy.",
-                    resp.status_code,
-                    url.split("/")[2],
-                )
-                continue
-            return resp
-        except requests.exceptions.ProxyError as exc:
-            last_exc = exc
-            if px is None:
-                break
-            log.warning(
-                "Proxy failed for Polymarket HTTP (%s) — retrying without proxy.",
-                url.split("/")[2],
-            )
-    if last_exc:
-        raise last_exc
-    raise RuntimeError("_requests_get_maybe_direct: no attempts")
+    """Direct GET without proxy."""
+    try:
+        resp = requests.get(url, params=params or {}, timeout=timeout)
+        resp.raise_for_status()
+        return resp
+    except requests.exceptions.RequestException as exc:
+        log.warning("Polymarket HTTP error (%s): %s", url.split("/")[2], exc)
+        raise exc
 
 
 def _fetch_market_clob_by_token_id(token_id: str) -> dict | None:
@@ -509,10 +511,10 @@ def _decode_negrisk_orders_with_info(
 
         def _order_trade_info(order_tuple: tuple, fill_amount: int | None = None) -> dict | None:
            
-            token_id    = order_tuple[4]
+            token_id     = order_tuple[4]
             maker_amount = order_tuple[5]  
             taker_amount = order_tuple[6] 
-            side_int    = order_tuple[10] 
+            side_int     = order_tuple[10]  
             if maker_amount == 0 or taker_amount == 0:
                 return None
             is_buy = side_int == 0
@@ -564,9 +566,7 @@ async def _check_negrisk_calldata(
 ) -> None:
     """
     For a NegRisk OrderFilled event, fetch the tx calldata and decode it to find
-    any tracked wallet address used as an order maker (e.g. Allah as taker via
-    matchOrders where takerOrder.maker == Allah's wallet).
-    Sends an instant DM from calldata + triggers REST check_and_alert for logging.
+    any tracked wallet address used as an order maker.
     """
     input_hex = await _fetch_tx_input(tx_hash)
     if not input_hex:
@@ -598,13 +598,8 @@ async def _check_negrisk_calldata(
 
 def fetch_recent_trades(wallet: str) -> list[dict]:
     params = {"user": wallet, "type": "TRADE", "limit": 5}
-    proxies = get_proxies()
-    kwargs: dict = {"params": params, "timeout": 15}
-    if proxies:
-        kwargs["proxies"] = proxies
-
     try:
-        resp = requests.get(POLYMARKET_API, **kwargs)
+        resp = requests.get(POLYMARKET_API, params=params, timeout=15)
         if resp.status_code == 403:
             log.error("403 Forbidden for wallet %s — IP may be geo-blocked.", wallet)
             return []
@@ -616,12 +611,6 @@ def fetch_recent_trades(wallet: str) -> list[dict]:
             return data["data"]
         log.warning("Unexpected API response shape for %s: %s", wallet, type(data))
         return []
-    except requests.exceptions.Timeout:
-        log.error("Request timed out for wallet %s.", wallet)
-    except requests.exceptions.ProxyError as exc:
-        log.error("Proxy error for wallet %s: %s", wallet, exc)
-    except requests.exceptions.ConnectionError as exc:
-        log.error("Connection error for wallet %s: %s", wallet, exc)
     except requests.exceptions.RequestException as exc:
         log.error("API request failed for wallet %s: %s", wallet, exc)
     return []
@@ -631,12 +620,8 @@ def fetch_current_price(slug: str, outcome: str) -> float | None:
     """Fetch the live market price for a specific outcome from the Gamma API."""
     if not slug:
         return None
-    proxies = get_proxies()
-    kwargs: dict = {"params": {"slug": slug}, "timeout": 10}
-    if proxies:
-        kwargs["proxies"] = proxies
     try:
-        resp = requests.get(GAMMA_API, **kwargs)
+        resp = requests.get(GAMMA_API, params={"slug": slug}, timeout=10)
         resp.raise_for_status()
         markets = resp.json()
         if not markets:
@@ -756,10 +741,13 @@ async def rpc_notify(
     rpc_alerted_txs.add(tx_hash)
     log.info("⚡ RPC instant alert — %s | %s %s @ %.4f ($%.2f)", whale_name, side, outcome or title[:30], price, usd_value)
 
+   
     for user_id in list(subscribers):
         try:
             user = await bot.fetch_user(user_id)
             await user.send(embed=embed)
+        except discord.Forbidden:
+            log.warning("Failed instant DM user %d: DMs closed or blocked.", user_id)
         except Exception as exc:
             log.error("Failed instant DM user %d: %s", user_id, exc)
 
@@ -955,13 +943,13 @@ async def check_and_alert(wallet: str, subscribers: set[int]) -> None:
         if usd_value < minimum_trade_usd(wallet):
             continue
 
-      
+        
         fingerprint = f"{wallet.lower()}_{trade.get('timestamp') or trade.get('createdAt') or ''}"
         if fingerprint in alerted_trades:
             continue
         alerted_trades.add(fingerprint)
 
-      
+        
         rpc_list = rpc_detections.get(wallet.lower(), [])
         rpc_at_iso: str | None = None
         while rpc_list:
@@ -1051,11 +1039,14 @@ async def check_and_alert(wallet: str, subscribers: set[int]) -> None:
         if rest_alert_key:
             alerted_wallet_txs.add(rest_alert_key)
 
+       
         for user_id in list(subscribers):
             try:
                 user = await bot.fetch_user(user_id)
                 await user.send(embed=embed)
                 log.info("DM'd user %d — %s", user_id, trade.get("title", "?"))
+            except discord.Forbidden:
+                log.warning("Failed to DM user %d: Bot was blocked or DMs closed.", user_id)
             except Exception as exc:
                 log.error("Failed to DM user %d: %s", user_id, exc)
 
@@ -1072,11 +1063,7 @@ async def check_and_alert(wallet: str, subscribers: set[int]) -> None:
 
 
 async def rpc_listener() -> None:
-    """
-    Subscribe to Polymarket exchange contract logs via Polygon WebSocket RPC.
-    Detects whale trades at block-confirmation time (~2s after on-chain settlement),
-    storing the detection timestamp so check_and_alert can tag entries as 'rpc'.
-    """
+    """Subscribe to Polymarket exchange contract logs via Polygon WebSocket RPC."""
     if not POLYGON_RPC_WS_URL:
         log.warning("No POLYGON_RPC_WS_URL in .env — RPC listener disabled. REST polling only.")
         return
@@ -1547,10 +1534,24 @@ class LeaderboardView(ui.View):
         self.current_page = 0
         self.per_page = 10
         self.timeframe = "All-Time"
+        self.sport_filter = "All Sports" 
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception, item: ui.Item):
+        log.error(f"UI Component Error in {item}: {error}")
+        traceback.print_exception(type(error), error, error.__traceback__)
+        if not interaction.response.is_done():
+            try:
+                await interaction.response.send_message("❌ Component error. Check the console.", ephemeral=True)
+            except:
+                pass
 
     def get_filtered_stats(self):
         server_stats = []
-        now = datetime.datetime.now(get_guild_tz(self.guild_id))
+        
+        
+        guild_tz = get_guild_tz(self.guild_id) 
+        
+        now = datetime.datetime.now(guild_tz)
         days_since_monday = now.weekday()
         week_start = (now - datetime.timedelta(days=days_since_monday)).replace(
             hour=0, minute=0, second=0, microsecond=0
@@ -1563,17 +1564,22 @@ class LeaderboardView(ui.View):
 
             filtered_bets = []
             for b in user_bets:
+                if self.sport_filter != "All Sports" and b.get("sport") != self.sport_filter:
+                    continue
+
                 if self.timeframe == "All-Time":
                     filtered_bets.append(b)
                 else:
                     if "timestamp" not in b:
                         continue
                     ts = datetime.datetime.fromisoformat(b["timestamp"])
-                    tz = get_guild_tz(self.guild_id)
+                    
+                   
                     if ts.tzinfo is None:
-                        ts = ts.replace(tzinfo=tz)
+                        ts = ts.replace(tzinfo=guild_tz)
                     else:
-                        ts = ts.astimezone(tz)
+                        ts = ts.astimezone(guild_tz)
+                        
                     if self.timeframe == "Weekly" and week_start <= ts <= week_end:
                         filtered_bets.append(b)
                     elif self.timeframe == "Monthly" and (now - ts).days <= 30:
@@ -1607,9 +1613,9 @@ class LeaderboardView(ui.View):
         page_stats = stats[start:end]
 
         embed = discord.Embed(
-            title=f"🏆 {self.guild_name} Leaderboard ({self.timeframe})",
+            title=f"🏆 {self.guild_name} Leaderboard",
             color=discord.Color.red(),
-            description=f"Showing rankings for **{self.timeframe.lower()}**."
+            description=f"Showing rankings for **{self.timeframe.lower()}** ({self.sport_filter})."
         )
 
         leaderboard_text = ""
@@ -1628,19 +1634,28 @@ class LeaderboardView(ui.View):
         discord.SelectOption(label="All-Time", emoji="🌎"),
         discord.SelectOption(label="Weekly", description="Mon 12am – Sun 11:59pm (EST)", emoji="📅"),
         discord.SelectOption(label="Monthly", description="Last 30 days", emoji="🌙")
-    ])
+    ], row=0)
     async def select_timeframe(self, interaction: discord.Interaction, select: ui.Select):
         self.timeframe = select.values[0]
         self.current_page = 0
         await interaction.response.edit_message(embed=self.create_embed(), view=self)
 
-    @ui.button(label="⬅️", style=discord.ButtonStyle.gray)
+   
+    @ui.select(placeholder="Filter by Sport", options=[discord.SelectOption(label="All Sports", emoji="🎮")] + [
+        discord.SelectOption(label=s, value=s) for s in SPORTS_LIST[:24] 
+    ], row=1)
+    async def select_sport(self, interaction: discord.Interaction, select: ui.Select):
+        self.sport_filter = select.values[0]
+        self.current_page = 0
+        await interaction.response.edit_message(embed=self.create_embed(), view=self)
+
+    @ui.button(label="⬅️", style=discord.ButtonStyle.gray, row=2)
     async def previous(self, interaction: discord.Interaction, button: ui.Button):
         if self.current_page > 0:
             self.current_page -= 1
             await interaction.response.edit_message(embed=self.create_embed(), view=self)
 
-    @ui.button(label="➡️", style=discord.ButtonStyle.gray)
+    @ui.button(label="➡️", style=discord.ButtonStyle.gray, row=2)
     async def next(self, interaction: discord.Interaction, button: ui.Button):
         stats = self.get_filtered_stats()
         if (self.current_page + 1) * self.per_page < len(stats):
@@ -1650,18 +1665,11 @@ class LeaderboardView(ui.View):
 
 
 class KillswitchModal(ui.Modal, title="🔐 Access Required"):
-    passcode = ui.TextInput(
-        label="Enter Passcode",
-        placeholder="••••••",
-        max_length=10,
-        min_length=1
-    )
+    passcode = ui.TextInput(label="Enter Passcode", placeholder="••••••", max_length=10, min_length=1)
 
     async def on_submit(self, interaction: discord.Interaction):
         if self.passcode.value.strip() != KILLSWITCH_PASSCODE:
-            return await interaction.response.send_message(
-                "❌ Incorrect passcode.", ephemeral=True
-            )
+            return await interaction.response.send_message("❌ Incorrect passcode.", ephemeral=True)
 
         user_id = interaction.user.id
         data = get_data()
@@ -1672,34 +1680,21 @@ class KillswitchModal(ui.Modal, title="🔐 Access Required"):
             if user_id in subs:
                 subs.remove(user_id)
             save_data(data)
-            await interaction.response.send_message(
-                "🔕 Deactivated. You will no longer receive Polymarket trade DMs.",
-                ephemeral=True
-            )
+            await interaction.response.send_message("🔕 Deactivated. You will no longer receive Polymarket trade DMs.", ephemeral=True)
         else:
             killswitch_subscribers.add(user_id)
             if user_id not in subs:
                 subs.append(user_id)
             save_data(data)
-            await interaction.response.send_message(
-                "🔔 Activated! You'll receive a private DM for every new trade from the tracked wallet.",
-                ephemeral=True
-            )
+            await interaction.response.send_message("🔔 Activated! You'll receive a private DM for every new trade from the tracked wallet.", ephemeral=True)
 
 
 class GodmodeModal(ui.Modal, title="🔐 Access Required"):
-    passcode = ui.TextInput(
-        label="Enter Passcode",
-        placeholder="••••••",
-        max_length=10,
-        min_length=1
-    )
+    passcode = ui.TextInput(label="Enter Passcode", placeholder="••••••", max_length=10, min_length=1)
 
     async def on_submit(self, interaction: discord.Interaction):
         if self.passcode.value.strip() != GODMODE_PASSCODE:
-            return await interaction.response.send_message(
-                "❌ Incorrect passcode.", ephemeral=True
-            )
+            return await interaction.response.send_message("❌ Incorrect passcode.", ephemeral=True)
 
         user_id = interaction.user.id
         data = get_data()
@@ -1710,34 +1705,21 @@ class GodmodeModal(ui.Modal, title="🔐 Access Required"):
             if user_id in subs:
                 subs.remove(user_id)
             save_data(data)
-            await interaction.response.send_message(
-                "🔕 Godmode deactivated. You will no longer receive trade DMs.",
-                ephemeral=True
-            )
+            await interaction.response.send_message("🔕 Deactivated. You will no longer receive trade DMs.", ephemeral=True)
         else:
             godmode_subscribers.add(user_id)
             if user_id not in subs:
                 subs.append(user_id)
             save_data(data)
-            await interaction.response.send_message(
-                "🔔 Godmode activated! You'll receive a private DM for every new trade from the tracked wallet.",
-                ephemeral=True
-            )
+            await interaction.response.send_message("🔔 Godmode activated! You'll receive a private DM for every new trade from the tracked wallet.", ephemeral=True)
 
 
 class HadesModal(ui.Modal, title="🔐 Access Required"):
-    passcode = ui.TextInput(
-        label="Enter Passcode",
-        placeholder="••••••",
-        max_length=10,
-        min_length=1
-    )
+    passcode = ui.TextInput(label="Enter Passcode", placeholder="••••••", max_length=10, min_length=1)
 
     async def on_submit(self, interaction: discord.Interaction):
         if self.passcode.value.strip() != HADES_PASSCODE:
-            return await interaction.response.send_message(
-                "❌ Incorrect passcode.", ephemeral=True
-            )
+            return await interaction.response.send_message("❌ Incorrect passcode.", ephemeral=True)
 
         user_id = interaction.user.id
         data = get_data()
@@ -1748,20 +1730,44 @@ class HadesModal(ui.Modal, title="🔐 Access Required"):
             if user_id in subs:
                 subs.remove(user_id)
             save_data(data)
-            await interaction.response.send_message(
-                "🔕 Hades deactivated. You will no longer receive trade DMs.",
-                ephemeral=True
-            )
+            await interaction.response.send_message("🔕 Deactivated. You will no longer receive trade DMs.", ephemeral=True)
         else:
             hades_subscribers.add(user_id)
             if user_id not in subs:
                 subs.append(user_id)
             save_data(data)
-            await interaction.response.send_message(
-                "🔔 Hades activated! You'll receive a private DM for every new trade from thanatos.",
-                ephemeral=True
-            )
+            await interaction.response.send_message("🔔 Hades activated! You'll receive a private DM for every new trade from karlanthonytowns.", ephemeral=True)
 
+
+
+class ServerSettingsModal(ui.Modal, title="🛠️ Server Threshold Configuration"):
+    min_units = ui.TextInput(label="Minimum Units Bettable", placeholder="e.g. 0.1", max_length=6, required=True)
+    max_units = ui.TextInput(label="Maximum Units Bettable", placeholder="e.g. 10.0", max_length=6, required=True)
+    min_odds = ui.TextInput(label="Minimum Odds Allowed (American or Dec)", placeholder="e.g. -500 or 1.20", max_length=6, required=True)
+    max_odds = ui.TextInput(label="Maximum Odds Allowed (American or Dec)", placeholder="e.g. +5000 or 51.0", max_length=6, required=True)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        try:
+            mn_u = float(self.min_units.value.strip())
+            mx_u = float(self.max_units.value.strip())
+            mn_o = float(self.min_odds.value.strip())
+            mx_o = float(self.max_odds.value.strip())
+        except ValueError:
+            return await interaction.response.send_message("❌ Please provide strictly valid numbers into threshold values.", ephemeral=True)
+
+        data = get_data()
+        settings = data.setdefault("__server_settings__", {})
+        settings[str(interaction.guild.id)] = {
+            "min_units": mn_u, "max_units": mx_u, "min_odds": mn_o, "max_odds": mx_o
+        }
+        save_data(data)
+
+        await interaction.response.send_message(
+            f"✅ **Server Settings Updated!**\n"
+            f"• Wager Units Bound: `{mn_u}u` to `{mx_u}u`\n"
+            f"• Wager Odds Bound: `{mn_o}` to `{mx_o}`",
+            ephemeral=True
+        )
 
 
 class MyBot(commands.Bot):
@@ -1769,28 +1775,52 @@ class MyBot(commands.Bot):
         super().__init__(command_prefix="/", intents=intents)
 
     async def setup_hook(self):
-        data = get_data()
-        for uid in data.get("__killswitch__", []):
-            killswitch_subscribers.add(int(uid))
-        log.info("Loaded %d killswitch subscriber(s).", len(killswitch_subscribers))
-        for uid in data.get("__godmode__", []):
-            godmode_subscribers.add(int(uid))
-        log.info("Loaded %d godmode subscriber(s).", len(godmode_subscribers))
-        for uid in data.get("__hades__", []):
-            hades_subscribers.add(int(uid))
-        log.info("Loaded %d hades subscriber(s).", len(hades_subscribers))
-        await self.tree.sync()
-        print(f"Synced slash commands for {self.user}")
+        try:
+            loop = asyncio.get_running_loop()
+            loop.set_default_executor(concurrent.futures.ThreadPoolExecutor(max_workers=50))
+            
+            data = get_data()
+            for uid in data.get("__killswitch__", []):
+                killswitch_subscribers.add(int(uid))
+            for uid in data.get("__godmode__", []):
+                godmode_subscribers.add(int(uid))
+            for uid in data.get("__hades__", []):
+                hades_subscribers.add(int(uid))
+            
+            
+            self.tree.on_error = self.on_app_command_error 
+            
+            await self.tree.sync()
+            log.info("Synced slash commands.")
+        except Exception as e:
+            log.error(f"Setup Hook Error: {e}")
+
+    
+    async def on_app_command_error(self, interaction: discord.Interaction, error: app_commands.AppCommandError):
+        cmd_name = interaction.command.name if interaction.command else 'Unknown'
+        log.error(f"Command Error in /{cmd_name}: {error}")
+        traceback.print_exception(type(error), error, error.__traceback__)
+        
+        if not interaction.response.is_done():
+            try:
+                await interaction.response.send_message("❌ An error occurred in the code. Check the console.", ephemeral=True)
+            except:
+                pass
+        else:
+            try:
+                await interaction.followup.send("❌ An error occurred while processing this command.", ephemeral=True)
+            except:
+                pass
 
     async def on_ready(self):
-        log.info("Logged in as %s (ID: %s)", self.user, self.user.id)
 
-        
+        log.info("Logged in as %s", self.user)
+
         target_guild_id = 1432450864974532892
         guild = self.get_guild(target_guild_id)
         if guild:
             avatar_url = "https://preview.redd.it/article-about-kakeguri-and-gambling-in-japan-eng-version-v0-uln00ahp9lb21.jpg?width=1440&format=pjpg&auto=webp&s=0dda9a6580b7bca7676d2e57578f57b704058750"
-            banner_url = "https://gifdb.com/images/high/animated-money-raining-dollars-mzdmqpce2kvb0b5d.gif" 
+            banner_url = "https://gifdb.com/images/high/animated-money-raining-dollars-mzdmqpce2kvb0b5d.gif"
 
             async with aiohttp.ClientSession() as session:
                 async with session.get(avatar_url) as resp:
@@ -1832,34 +1862,21 @@ class MyBot(commands.Bot):
                             print(f"Successfully updated banner in {guild2.name}")
                         except Exception as e: print(f"Failed banner: {e}")
 
-
-        log.info("Seeding last-seen timestamps (suppressing historical trades)…")
-        seed_wallets = list(TRACKED_WALLETS)
-        seed_wallets.extend(GODMODE_WALLETS)
-        if HADES_WALLET:
-            seed_wallets.append(HADES_WALLET)
-        
+        seed_wallets = list(TRACKED_WALLETS) + GODMODE_WALLETS + [HADES_WALLET]
         for wallet in seed_wallets:
-            trades = await asyncio.get_event_loop().run_in_executor(
-                None, fetch_recent_trades, wallet
-            )
-            if trades:
-                ts = str(trades[0].get("timestamp") or trades[0].get("createdAt") or "")
-                last_seen[wallet] = ts or "__initialised__"
-                log.info("Wallet %s seeded at: %s", wallet[:10] + "…", last_seen[wallet])
-            else:
-                last_seen[wallet] = ""
+            if not wallet: continue
+            try:
+                trades = await asyncio.get_event_loop().run_in_executor(None, fetch_recent_trades, wallet)
+                last_seen[wallet] = str(trades[0].get("timestamp", "")) if trades else "__initialised__"
+            except Exception as e:
+                log.error(f"Seeding error for {wallet}: {e}")
 
-        if not poll_wallets.is_running():
-            poll_wallets.start()
-        if GODMODE_WALLETS and not poll_godmode_wallet.is_running():
-            poll_godmode_wallet.start()
-        if HADES_WALLET and not poll_hades_wallet.is_running():
-            poll_hades_wallet.start()
+        if not poll_wallets.is_running(): poll_wallets.start()
+        if GODMODE_WALLETS and not poll_godmode_wallet.is_running(): poll_godmode_wallet.start()
+        if HADES_WALLET and not poll_hades_wallet.is_running(): poll_hades_wallet.start()
 
         asyncio.create_task(rpc_listener())
-        log.info("Started RPC listener (Polygon on-chain events).")
-
+        log.info("RPC listener started.")
 
 bot = MyBot()
 
@@ -1892,7 +1909,21 @@ async def poll_hades_wallet() -> None:
 @bot.tree.command(name="bet", description="Track a new bet")
 @app_commands.describe(sport="The sport/league this bet belongs to")
 @app_commands.choices(sport=[Choice(name=s, value=s) for s in SPORTS_LIST])
-async def bet(interaction: discord.Interaction, sport: Choice[str], pick: str, units: Range[float, 0, 10], odds: float):
+async def bet(interaction: discord.Interaction, sport: Choice[str], pick: str, units: float, odds: float):
+   
+    data = get_data()
+    server_settings = data.get("__server_settings__", {}).get(str(interaction.guild.id))
+    
+    if server_settings:
+        if not (server_settings["min_units"] <= units <= server_settings["max_units"]):
+            return await interaction.response.send_message(
+                f"❌ Wager units out of bounds for server config (`{server_settings['min_units']}u` - `{server_settings['max_units']}u`)", ephemeral=True
+            )
+        if not (server_settings["min_odds"] <= odds <= server_settings["max_odds"]):
+            return await interaction.response.send_message(
+                f"❌ Wager odds outside bounds for server config (`{server_settings['min_odds']}` - `{server_settings['max_odds']}`)", ephemeral=True
+            )
+
     await interaction.response.defer()
     user_id, guild_id = str(interaction.user.id), str(interaction.guild.id)
     user_key = f"{guild_id}_{user_id}"
@@ -1900,7 +1931,6 @@ async def bet(interaction: discord.Interaction, sport: Choice[str], pick: str, u
     decimal_odds = convert_to_decimal(odds)
     display_odds = format_odds(odds)
 
-    data = get_data()
     if user_key not in data:
         data[user_key] = []
 
@@ -1924,6 +1954,20 @@ async def bet(interaction: discord.Interaction, sport: Choice[str], pick: str, u
     embed.set_footer(text=f"ID: {bet_id} • {local_time.strftime('%I:%M %p')}")
 
     await interaction.followup.send(embed=embed)
+    if interaction.guild_id == TARGET_GUILD_ID:
+        tg_msg = (
+            f"📣 <b>New Bet Placed!</b>\n\n"
+            f"👤 <b>Bettor:</b> {interaction.user.display_name}\n"
+            f"🏅 <b>Sport:</b> {sport.value}\n"
+            f"🎯 <b>Pick:</b> {pick}\n"
+            f"💰 <b>Wager:</b> {units}u\n"
+            f"📈 <b>Odds:</b> {display_odds}\n\n"
+            f"🆔 <code>{bet_id}</code>"
+        )
+        asyncio.create_task(send_to_telegram(tg_msg))
+    
+
+    
 
     tailers = data.get("__tails__", {}).get(user_key, [])
     for tailer_id in tailers:
@@ -2032,6 +2076,7 @@ async def on_raw_reaction_remove(payload):
 
 @bot.tree.command(name="pnl", description="Show your total Profit/Loss")
 async def pnl(interaction: discord.Interaction):
+    await interaction.response.defer() 
     data = get_data()
     user_key = f"{interaction.guild.id}_{interaction.user.id}"
     user_bets = data.get(user_key, [])
@@ -2044,7 +2089,8 @@ async def pnl(interaction: discord.Interaction):
     embed = discord.Embed(title=f"💰 PnL Report: {interaction.user.display_name}", color=discord.Color.red())
     embed.add_field(name="Total Profit/Loss", value=f"**{total_pnl} units**", inline=False)
     embed.add_field(name="Record", value=f"`{wins}W - {losses}L - {cov}CO/V`", inline=True)
-    await interaction.response.send_message(embed=embed)
+    
+    await interaction.followup.send(embed=embed)
 
 
 @bot.tree.command(name="history", description="Show a user's bet history. Sorts by most recent.")
@@ -2125,7 +2171,7 @@ async def removebet(interaction: discord.Interaction, bet_id: str):
 @bot.tree.command(name="editbet", description="Edit a bet. Deletes old slip and creates a new one.")
 @app_commands.describe(bet_id="The ID of the bet to change", sport="Corrected sport", user="Staff only: Tag the user")
 @app_commands.choices(sport=[Choice(name=s, value=s) for s in SPORTS_LIST])
-async def editbet(interaction: discord.Interaction, bet_id: str, sport: Choice[str], new_pick: str, new_units: Range[float, 0, 10], new_odds: float, user: discord.Member = None):
+async def editbet(interaction: discord.Interaction, bet_id: str, sport: Choice[str], new_pick: str, new_units: float, new_odds: float, user: discord.Member = None):
     await interaction.response.defer(ephemeral=True)
 
     data = get_data()
@@ -2220,7 +2266,7 @@ async def cashout(interaction: discord.Interaction, bet_id: str, payout_amount: 
         actual_profit = round((original_stake * cashout_odds) - original_stake, 2)
         display_val = f"{cashout_odds} Odds"
     else:
-        return await interaction.response.send_message("Please provide either `payout_amount` or `cashout_odds`.", ephemeral=True)
+        return await interaction.response.send_message("Please provide either `payout_amount` or `cashout_odds__`.", ephemeral=True)
 
     bet_to_pull["status"] = "Cashed Out"
     bet_to_pull["profit"] = actual_profit
@@ -2238,24 +2284,85 @@ async def cashout(interaction: discord.Interaction, bet_id: str, payout_amount: 
 
 @bot.tree.command(name="leaderboard", description="Show top bettors by timeframe")
 async def leaderboard(interaction: discord.Interaction):
+    await interaction.response.defer() 
+    
     data = get_data()
     view = LeaderboardView(data, interaction.guild.id, interaction.guild.name)
 
     if not view.get_filtered_stats():
-        return await interaction.response.send_message("No bets recorded for this server yet.", ephemeral=True)
+        return await interaction.followup.send("No bets recorded for this server yet.", ephemeral=True)
 
-    await interaction.response.send_message(embed=view.create_embed(), view=view)
+    await interaction.followup.send(embed=view.create_embed(), view=view)
 
+@bot.tree.command(name="serverstats", description="View overall betting statistics for the entire server")
+async def serverstats(interaction: discord.Interaction):
+    await interaction.response.defer() 
+    data = get_data()
+    guild_prefix = f"{interaction.guild.id}_"
+
+    total_wins = 0
+    total_losses = 0
+    total_staked = 0.0
+    total_pnl = 0.0
+    user_pnls = {}
+
+    for key, bets in data.items():
+        if not key.startswith(guild_prefix):
+            continue
+
+        user_pnl = 0.0
+        user_name = "Unknown"
+
+        for b in bets:
+            user_name = b.get("user_name", "Unknown")
+            status = b.get("status")
+            
+            if status in ["Win", "Loss", "Cashed Out"]:
+                total_staked += float(b["units"])
+            
+            if status == "Win":
+                total_wins += 1
+            elif status == "Loss":
+                total_losses += 1
+
+            profit = float(b.get("profit", 0.0))
+            total_pnl += profit
+            user_pnl += profit
+
+        if bets:
+            user_pnls[user_name] = user_pnls.get(user_name, 0.0) + user_pnl
+
+    total_settled = total_wins + total_losses
+    winrate = round((total_wins / total_settled) * 100, 1) if total_settled > 0 else 0
+    roi = round((total_pnl / total_staked) * 100, 1) if total_staked > 0 else 0
+    
+    if user_pnls:
+        leader = max(user_pnls, key=user_pnls.get)
+        leader_pnl = round(user_pnls[leader], 2)
+        leader_str = f"**{leader}** (+{leader_pnl}u)" if leader_pnl > 0 else f"**{leader}** ({leader_pnl}u)"
+    else:
+        leader_str = "N/A"
+
+    embed = discord.Embed(title=f"📊 {interaction.guild.name} Server Stats", color=discord.Color.gold())
+    embed.add_field(name="Total Record", value=f"`{total_wins}W - {total_losses}L`", inline=True)
+    embed.add_field(name="Win Rate", value=f"`{winrate}%`", inline=True)
+    embed.add_field(name="Global ROI", value=f"`{roi}%`", inline=True)
+    embed.add_field(name="Total Units Wagered", value=f"`{round(total_staked, 2)}u`", inline=True)
+    embed.add_field(name="Server Net P/L", value=f"`{round(total_pnl, 2)}u`", inline=True)
+    embed.add_field(name="Server Leader 👑", value=leader_str, inline=True)
+
+    await interaction.followup.send(embed=embed)
 
 @bot.tree.command(name="profile", description="View a bettor's full profile and sport stats")
 async def profile(interaction: discord.Interaction, user: discord.Member = None):
+    await interaction.response.defer() 
     target_user = user or interaction.user
     data = get_data()
     user_key = f"{interaction.guild.id}_{target_user.id}"
     user_bets = data.get(user_key, [])
 
     if not user_bets:
-        return await interaction.response.send_message(f"No data found for {target_user.display_name}.", ephemeral=True)
+        return await interaction.followup.send(f"No data found for {target_user.display_name}.", ephemeral=True)
 
     settled_bets = [b for b in user_bets if b['status'] in ["Win", "Loss"]]
     wins = len([b for b in settled_bets if b['status'] == "Win"])
@@ -2296,7 +2403,7 @@ async def profile(interaction: discord.Interaction, user: discord.Member = None)
 
     embed.add_field(name="🏟️ SPORT BREAKDOWN", value=sport_stats or "No sports tracked yet.", inline=False)
 
-    await interaction.response.send_message(embed=embed)
+    await interaction.followup.send(embed=embed)
 
 
 @bot.tree.command(name="edithistory", description="ADMIN ONLY: Manually override a bet's details and exact profit.")
@@ -2355,12 +2462,12 @@ async def edithistory(interaction: discord.Interaction, bet_id: str, new_pick: s
 @bot.tree.command(name="help", description="View all available commands and how to use the bot")
 async def help(interaction: discord.Interaction):
     embed = discord.Embed(
-        title="🎲 Bet Tracker Pro - Help Menu",
+        title="🎲 Bet Tracker - Help Menu",
         description="Track your bets, climb the leaderboard, and analyze your ROI by sport.",
         color=discord.Color.red()
     )
 
-    all_cmds = (
+    core_cmds = (
         "📝 **/bet [sport] [pick] [units] [odds]**\n"
         "Starts a new bet slip. Select your sport from the dropdown.\n\n"
         "👤 **/profile (@user)**\n"
@@ -2376,15 +2483,25 @@ async def help(interaction: discord.Interaction):
         "🗑️ **/removebet [id]**\n"
         "Delete a specific bet. Can also use poop emoji on the slip.\n\n"
         "💰 **/pnl**\n"
-        "Quick check of your total units won/lost and overall record.\n\n"
+        "Quick check of your total units won/lost and overall record."
+    )
+    
+    util_cmds = (
         "⏳ **/pending (@user)**\n"
         "View and settle a user's pending bets with interactive buttons. Defaults to yourself.\n\n"
         "📋 **/pendingall**\n"
         "View all pending bets across the server. Anyone can browse; only admins/staff can settle.\n\n"
-        "🔔 **/tail @user**\n"
+        "🛠️ **/serversettings**\n"
+        "Configure limits for units and odds thresholds on this server.\n\n"
+        "📊 **/serverstats**\n"
+        "View total server record, win %, ROI %, units wagered, and the server leader.\n\n"
+        "📣 **/tail @user**\n"
         "Get a private DM whenever that user posts a bet. Run again on the same user to untail."
     )
-    embed.add_field(name="🚀 Available Commands", value=all_cmds, inline=False)
+
+   
+    embed.add_field(name="🚀 Core Commands", value=core_cmds, inline=False)
+    embed.add_field(name="⚙️ Utility & Admin Commands", value=util_cmds, inline=False)
 
     settle_guide = (
         "React to your **Bet Slip** to update the status:\n"
@@ -2493,6 +2610,14 @@ async def godmode(interaction: discord.Interaction):
 async def hades(interaction: discord.Interaction):
     await interaction.response.send_modal(HadesModal())
 
+
+
+@bot.tree.command(name="serversettings", description="ADMIN ONLY: Configure limit thresholds for bets inside this server")
+@app_commands.checks.has_permissions(administrator=True)
+async def serversettings(interaction: discord.Interaction):
+    await interaction.response.send_modal(ServerSettingsModal())
+
+
 UTC_TIMEZONES = [
     Choice(name="UTC-11:00 (Midway)", value="Pacific/Midway"),
     Choice(name="UTC-10:00 (Hawaii)", value="Pacific/Honolulu"),
@@ -2541,18 +2666,11 @@ async def resethistory(interaction: discord.Interaction, user: discord.Member):
         await interaction.response.send_message(f"❌ No history found for **{user.display_name}**.", ephemeral=True)
 
 class KSServerModal(ui.Modal, title="🔐 Server Access Required"):
-    passcode = ui.TextInput(
-        label="Enter Passcode",
-        placeholder="••••••",
-        max_length=10,
-        min_length=1
-    )
+    passcode = ui.TextInput(label="Enter Passcode", placeholder="••••••", max_length=10, min_length=1)
 
     async def on_submit(self, interaction: discord.Interaction):
         if self.passcode.value.strip() != "69420":
-            return await interaction.response.send_message(
-                "❌ Incorrect passcode.", ephemeral=True
-            )
+            return await interaction.response.send_message("❌ Incorrect passcode.", ephemeral=True)
 
         channel_id = interaction.channel_id
         data = get_data()
@@ -2561,17 +2679,11 @@ class KSServerModal(ui.Modal, title="🔐 Server Access Required"):
         if channel_id in subs:
             subs.remove(channel_id)
             save_data(data)
-            await interaction.response.send_message(
-                f"🔕 Deactivated. Killswitch trades will no longer post in <#{channel_id}>.",
-                ephemeral=True
-            )
+            await interaction.response.send_message(f"🔕 Deactivated. Killswitch trades will no longer post in <#{channel_id}>.", ephemeral=True)
         else:
             subs.append(channel_id)
             save_data(data)
-            await interaction.response.send_message(
-                f"🔔 Activated! Killswitch trades will now be posted directly into <#{channel_id}>.",
-                ephemeral=True
-            )
+            await interaction.response.send_message(f"🔔 Activated! Killswitch trades will now be posted directly into <#{channel_id}>.", ephemeral=True)
 
 
 @bot.tree.command(name="ksserver", description="ADMIN ONLY: Route killswitch trades to this specific channel")
@@ -2590,7 +2702,6 @@ async def broadcast_ks_to_channels(embed: discord.Embed, wallet: str):
     
     for channel_id in ks_channels:
         channel = bot.get_channel(int(channel_id))
-        
         
         if channel is None:
             try:

@@ -510,9 +510,9 @@ def _decode_negrisk_orders_with_info(
         def _order_trade_info(order_tuple: tuple, fill_amount: int | None = None) -> dict | None:
            
             token_id    = order_tuple[4]
-            maker_amount = order_tuple[5]  # USDC (BUY) or shares (SELL)
-            taker_amount = order_tuple[6]  # shares (BUY) or USDC (SELL)
-            side_int    = order_tuple[10]  # 0=BUY, 1=SELL
+            maker_amount = order_tuple[5]  
+            taker_amount = order_tuple[6] 
+            side_int    = order_tuple[10] 
             if maker_amount == 0 or taker_amount == 0:
                 return None
             is_buy = side_int == 0
@@ -1785,7 +1785,7 @@ class MyBot(commands.Bot):
     async def on_ready(self):
         log.info("Logged in as %s (ID: %s)", self.user, self.user.id)
 
-        # --- Restoration of Guild Assets Logic ---
+        
         target_guild_id = 1432450864974532892
         guild = self.get_guild(target_guild_id)
         if guild:
@@ -1809,7 +1809,30 @@ class MyBot(commands.Bot):
                             print(f"Successfully updated banner in {guild.name}")
                         except Exception as e: print(f"Failed banner: {e}")
 
-        # --- Original Seeding & Loops Logic ---
+        target_guild_id_2 = 1348189032831647774
+        guild2 = self.get_guild(target_guild_id_2)
+        if guild2:
+            avatar_url = "https://media.npr.org/assets/img/2012/11/09/01_posters_slide-f0f2ec5dd1b8ebd6728c4b47bce3054b673211b0.jpg"
+            banner_url = "https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcRiiZrGxjFnPuOD0KIMtvNRojyPKV6wejYqfckz7IEGnQ&s=10"
+
+            async with aiohttp.ClientSession() as session:
+                async with session.get(avatar_url) as resp:
+                    if resp.status == 200:
+                        avatar_data = await resp.read()
+                        try:
+                            await guild2.me.edit(avatar=avatar_data)
+                            print(f"Successfully updated avatar in {guild2.name}")
+                        except Exception as e: print(f"Failed avatar: {e}")
+
+                async with session.get(banner_url) as resp:
+                    if resp.status == 200:
+                        banner_data = await resp.read()
+                        try:
+                            await guild2.me.edit(banner=banner_data)
+                            print(f"Successfully updated banner in {guild2.name}")
+                        except Exception as e: print(f"Failed banner: {e}")
+
+
         log.info("Seeding last-seen timestamps (suppressing historical trades)…")
         seed_wallets = list(TRACKED_WALLETS)
         seed_wallets.extend(GODMODE_WALLETS)
@@ -2568,7 +2591,7 @@ async def broadcast_ks_to_channels(embed: discord.Embed, wallet: str):
     for channel_id in ks_channels:
         channel = bot.get_channel(int(channel_id))
         
-        # Fallback if the channel isn't in the bot's active memory cache
+        
         if channel is None:
             try:
                 channel = await bot.fetch_channel(int(channel_id))

@@ -1907,13 +1907,22 @@ async def poll_hades_wallet() -> None:
 
 
 @bot.tree.command(name="bet", description="Track a new bet")
-@app_commands.describe(sport="The sport/league this bet belongs to")
+@app_commands.describe(
+    sport="The sport/league this bet belongs to",
+    ping="Optional: a role to ping alongside the slip (@everyone is not allowed)"
+)
 @app_commands.choices(sport=[Choice(name=s, value=s) for s in SPORTS_LIST])
-async def bet(interaction: discord.Interaction, sport: Choice[str], pick: str, units: float, odds: float):
-   
+async def bet(interaction: discord.Interaction, sport: Choice[str], pick: str, units: float, odds: float, ping: discord.Role = None):
+
+    # Blocks @everyone/@here from being pinged through the optional role parameter
+    if ping is not None and ping.is_default():
+        return await interaction.response.send_message(
+            "❌ You can't ping `@everyone` with this command. Pick an actual role.", ephemeral=True
+        )
+
     data = get_data()
     server_settings = data.get("__server_settings__", {}).get(str(interaction.guild.id))
-    
+
     if server_settings:
         if not (server_settings["min_units"] <= units <= server_settings["max_units"]):
             return await interaction.response.send_message(
@@ -1953,7 +1962,17 @@ async def bet(interaction: discord.Interaction, sport: Choice[str], pick: str, u
     local_time = interaction.created_at.astimezone(get_guild_tz(interaction.guild.id))
     embed.set_footer(text=f"ID: {bet_id} • {local_time.strftime('%I:%M %p')}")
 
-    await interaction.followup.send(embed=embed)
+    # Mention goes in content, not the embed — embed mentions never actually ping.
+    # allowed_mentions is scoped to just this role so @everyone/@here can never fire.
+    if ping is not None:
+        await interaction.followup.send(
+            content=ping.mention,
+            embed=embed,
+            allowed_mentions=discord.AllowedMentions(everyone=False, users=False, roles=[ping])
+        )
+    else:
+        await interaction.followup.send(embed=embed)
+
     if interaction.guild_id == TARGET_GUILD_ID:
         tg_msg = (
             f"📣 <b>New Bet Placed!</b>\n\n"

@@ -13,7 +13,6 @@ from discord import app_commands, ui
 from discord.app_commands import Choice, Range
 from discord.ext import commands, tasks
 from dotenv import load_dotenv
-from web3 import Web3 as _Web3
 import concurrent.futures
 import traceback
 
@@ -116,12 +115,10 @@ _ORDER_TUPLE = (
     "uint256,uint256,uint256,uint8,uint8,bytes)"
 )
 
-def _sel(sig: str) -> str:
-    return _Web3.keccak(text=sig).hex()[2:10]  
 
-_MATCH_ORDERS_SEL = _sel(f"matchOrders({_ORDER_TUPLE},{_ORDER_TUPLE}[],uint256,uint256[])")
-_FILL_ORDER_SEL   = _sel(f"fillOrder({_ORDER_TUPLE},uint256)")
-_FILL_ORDERS_SEL  = _sel(f"fillOrders({_ORDER_TUPLE}[],uint256[])")
+_MATCH_ORDERS_SEL = "0f0c055b"
+_FILL_ORDER_SEL   = "729aaf39"
+_FILL_ORDERS_SEL  = "98eff667"
 
 last_seen: dict[str, str] = {}             
 rpc_detections: dict[str, list[str]] = {}  
@@ -1558,6 +1555,9 @@ class LeaderboardView(ui.View):
         )
         week_end = week_start + datetime.timedelta(days=6, hours=23, minutes=59, seconds=59)
 
+    
+        month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+
         for key, user_bets in self.all_data.items():
             if not key.startswith(f"{self.guild_id}_"):
                 continue
@@ -1582,7 +1582,7 @@ class LeaderboardView(ui.View):
                         
                     if self.timeframe == "Weekly" and week_start <= ts <= week_end:
                         filtered_bets.append(b)
-                    elif self.timeframe == "Monthly" and (now - ts).days <= 30:
+                    elif self.timeframe == "Monthly" and ts >= month_start:
                         filtered_bets.append(b)
 
             if not filtered_bets:
@@ -1633,7 +1633,7 @@ class LeaderboardView(ui.View):
     @ui.select(placeholder="Choose Timeframe", options=[
         discord.SelectOption(label="All-Time", emoji="🌎"),
         discord.SelectOption(label="Weekly", description="Mon 12am – Sun 11:59pm (EST)", emoji="📅"),
-        discord.SelectOption(label="Monthly", description="Last 30 days", emoji="🌙")
+        discord.SelectOption(label="Monthly", description="1st 12am – end of month", emoji="🌙")
     ], row=0)
     async def select_timeframe(self, interaction: discord.Interaction, select: ui.Select):
         self.timeframe = select.values[0]
@@ -1772,7 +1772,13 @@ class ServerSettingsModal(ui.Modal, title="🛠️ Server Threshold Configuratio
 
 class MyBot(commands.Bot):
     def __init__(self):
-        super().__init__(command_prefix="/", intents=intents)
+        super().__init__(
+            command_prefix="/",
+            intents=intents,
+            chunk_guilds_at_startup=False,
+            member_cache_flags=discord.MemberCacheFlags.none(),
+            max_messages=None,
+        )
 
     async def setup_hook(self):
         try:
@@ -1914,7 +1920,7 @@ async def poll_hades_wallet() -> None:
 @app_commands.choices(sport=[Choice(name=s, value=s) for s in SPORTS_LIST])
 async def bet(interaction: discord.Interaction, sport: Choice[str], pick: str, units: float, odds: float, ping: discord.Role = None):
 
-    # Blocks @everyone/@here from being pinged through the optional role parameter
+   
     if ping is not None and ping.is_default():
         return await interaction.response.send_message(
             "❌ You can't ping `@everyone` with this command. Pick an actual role.", ephemeral=True
@@ -1962,16 +1968,20 @@ async def bet(interaction: discord.Interaction, sport: Choice[str], pick: str, u
     local_time = interaction.created_at.astimezone(get_guild_tz(interaction.guild.id))
     embed.set_footer(text=f"ID: {bet_id} • {local_time.strftime('%I:%M %p')}")
 
-    # Mention goes in content, not the embed — embed mentions never actually ping.
-    # allowed_mentions is scoped to just this role so @everyone/@here can never fire.
+    await interaction.followup.send(embed=embed)
+
+
     if ping is not None:
-        await interaction.followup.send(
-            content=ping.mention,
-            embed=embed,
-            allowed_mentions=discord.AllowedMentions(everyone=False, users=False, roles=[ping])
-        )
-    else:
-        await interaction.followup.send(embed=embed)
+        try:
+            await interaction.channel.send(
+                ping.mention,
+                delete_after=30,
+                allowed_mentions=discord.AllowedMentions(everyone=False, users=False, roles=[ping])
+            )
+        except discord.Forbidden:
+            log.warning("No permission to send ping message in channel %s", interaction.channel_id)
+        except Exception as exc:
+            log.error("Failed to send ping message: %s", exc)
 
     if interaction.guild_id == TARGET_GUILD_ID:
         tg_msg = (

@@ -149,13 +149,6 @@ hades_subscribers: set[int] = set()
 if HADES_WALLET:
     WALLET_NAMES.setdefault(HADES_WALLET.lower(), "karlanthonytowns")
 
-PTM_WALLET: str = os.getenv("PTM_WALLET", "")
-PTM_PASSCODE: str = os.getenv("PTM_PASSCODE", "")
-ptm_subscribers: set[int] = set()
-if PTM_WALLET:
-    WALLET_NAMES.setdefault(PTM_WALLET.lower(), "passthemoney")
-PTM_WALLET_LOWER: str = PTM_WALLET.lower() if PTM_WALLET else ""
-
 
 def _matching_wallet(wallets: list[str], wallet_lower: str) -> str | None:
     return next((w for w in wallets if w.lower() == wallet_lower), None)
@@ -591,9 +584,6 @@ async def _check_negrisk_calldata(
         if wallet is None and hades_lower == wallet_lower:
             wallet = HADES_WALLET
             subs = hades_subscribers
-        if wallet is None and PTM_WALLET_LOWER and PTM_WALLET_LOWER == wallet_lower:
-            wallet = PTM_WALLET
-            subs = ptm_subscribers
         if wallet:
             if tx_hash not in rpc_alerted_txs:
                 market_info = await asyncio.get_event_loop().run_in_executor(
@@ -767,7 +757,6 @@ async def rpc_notify(
                 log.error("Failed instant channel send: %s", exc)
 
     await broadcast_ks_to_channels(embed, wallet)
-    await broadcast_ptm_to_channels(embed, wallet)
 
 
 async def _rpc_instant_notify(
@@ -830,9 +819,6 @@ async def _handle_rpc_log_event(
         if wallet is None and hades_lower == wallet_lower:
             wallet = HADES_WALLET
             subs = hades_subscribers
-        if wallet is None and PTM_WALLET_LOWER and PTM_WALLET_LOWER == wallet_lower:
-            wallet = PTM_WALLET
-            subs = ptm_subscribers
 
         if wallet:
             if tx_hash not in rpc_alerted_txs:
@@ -1071,7 +1057,6 @@ async def check_and_alert(wallet: str, subscribers: set[int]) -> None:
 
 
         await broadcast_ks_to_channels(embed, wallet)
-        await broadcast_ptm_to_channels(embed, wallet)
 
 
 async def rpc_listener() -> None:
@@ -1090,7 +1075,6 @@ async def rpc_listener() -> None:
         all_tracked_lower
         | godmode_lowers
         | ({hades_lower} if hades_lower else set())
-        | ({PTM_WALLET_LOWER} if PTM_WALLET_LOWER else set())
     )
     wallet_topics = [_topic_address(wallet) for wallet in all_wallets_lower]
     if not wallet_topics:
@@ -1755,32 +1739,6 @@ class HadesModal(ui.Modal, title="🔐 Access Required"):
             await interaction.response.send_message("🔔 Hades activated! You'll receive a private DM for every new trade from karlanthonytowns.", ephemeral=True)
 
 
-class PTMModal(ui.Modal, title="🔐 Access Required"):
-    passcode = ui.TextInput(label="Enter Passcode", placeholder="••••••", max_length=10, min_length=1)
-
-    async def on_submit(self, interaction: discord.Interaction):
-        if self.passcode.value.strip() != PTM_PASSCODE:
-            return await interaction.response.send_message("❌ Incorrect passcode.", ephemeral=True)
-
-        user_id = interaction.user.id
-        data = get_data()
-        subs: list = data.setdefault("__ptm__", [])
-
-        if user_id in ptm_subscribers:
-            ptm_subscribers.discard(user_id)
-            if user_id in subs:
-                subs.remove(user_id)
-            save_data(data)
-            await interaction.response.send_message("🔕 Deactivated. You will no longer receive trade DMs.", ephemeral=True)
-        else:
-            ptm_subscribers.add(user_id)
-            if user_id not in subs:
-                subs.append(user_id)
-            save_data(data)
-            await interaction.response.send_message("🔔 Activated! You'll receive a private DM for every new trade from passthemoney.", ephemeral=True)
-
-
-
 class ServerSettingsModal(ui.Modal, title="🛠️ Server Threshold Configuration"):
     min_units = ui.TextInput(label="Minimum Units Bettable", placeholder="e.g. 0.1", max_length=6, required=True)
     max_units = ui.TextInput(label="Maximum Units Bettable", placeholder="e.g. 10.0", max_length=6, required=True)
@@ -1833,9 +1791,6 @@ class MyBot(commands.Bot):
                 godmode_subscribers.add(int(uid))
             for uid in data.get("__hades__", []):
                 hades_subscribers.add(int(uid))
-            for uid in data.get("__ptm__", []):
-                ptm_subscribers.add(int(uid))
-            
             
             self.tree.on_error = self.on_app_command_error 
             
@@ -1911,7 +1866,7 @@ class MyBot(commands.Bot):
                             print(f"Successfully updated banner in {guild2.name}")
                         except Exception as e: print(f"Failed banner: {e}")
 
-        seed_wallets = list(TRACKED_WALLETS) + GODMODE_WALLETS + [HADES_WALLET, PTM_WALLET]
+        seed_wallets = list(TRACKED_WALLETS) + GODMODE_WALLETS + [HADES_WALLET]
         for wallet in seed_wallets:
             if not wallet: continue
             try:
@@ -1923,7 +1878,6 @@ class MyBot(commands.Bot):
         if not poll_wallets.is_running(): poll_wallets.start()
         if GODMODE_WALLETS and not poll_godmode_wallet.is_running(): poll_godmode_wallet.start()
         if HADES_WALLET and not poll_hades_wallet.is_running(): poll_hades_wallet.start()
-        if PTM_WALLET and not poll_ptm_wallet.is_running(): poll_ptm_wallet.start()
 
         asyncio.create_task(rpc_listener())
         log.info("RPC listener started.")
@@ -1954,14 +1908,6 @@ async def poll_hades_wallet() -> None:
     if not HADES_WALLET:
         return
     await check_and_alert(HADES_WALLET, hades_subscribers)
-
-
-@tasks.loop(seconds=POLL_INTERVAL)
-async def poll_ptm_wallet() -> None:
-    """30s heartbeat for the passthemoney wallet."""
-    if not PTM_WALLET:
-        return
-    await check_and_alert(PTM_WALLET, ptm_subscribers)
 
 
 @bot.tree.command(name="bet", description="Track a new bet")
@@ -2687,11 +2633,6 @@ async def godmode(interaction: discord.Interaction):
     await interaction.response.send_modal(GodmodeModal())
 
 
-@bot.tree.command(name="passthemoney", description="⚙️ Advanced settings")
-async def passthemoney(interaction: discord.Interaction):
-    await interaction.response.send_modal(PTMModal())
-
-
 @bot.tree.command(name="hades", description="⚙️ Advanced settings")
 async def hades(interaction: discord.Interaction):
     await interaction.response.send_modal(HadesModal())
@@ -2800,57 +2741,6 @@ async def broadcast_ks_to_channels(embed: discord.Embed, wallet: str):
                 await channel.send(embed=embed)
             except discord.HTTPException as exc:
                 log.error("Failed to send KS alert to channel %s: %s", channel_id, exc)
-
-
-class PTMServerModal(ui.Modal, title="🔐 Server Access Required"):
-    passcode = ui.TextInput(label="Enter Passcode", placeholder="••••••", max_length=10, min_length=1)
-
-    async def on_submit(self, interaction: discord.Interaction):
-        if self.passcode.value.strip() != "69420":
-            return await interaction.response.send_message("❌ Incorrect passcode.", ephemeral=True)
-
-        channel_id = interaction.channel_id
-        data = get_data()
-        subs: list = data.setdefault("__ptm_channels__", [])
-
-        if channel_id in subs:
-            subs.remove(channel_id)
-            save_data(data)
-            await interaction.response.send_message(f"🔕 Deactivated. passthemoney trades will no longer post in <#{channel_id}>.", ephemeral=True)
-        else:
-            subs.append(channel_id)
-            save_data(data)
-            await interaction.response.send_message(f"🔔 Activated! passthemoney trades will now be posted directly into <#{channel_id}>.", ephemeral=True)
-
-
-@bot.tree.command(name="ptmserver", description="ADMIN ONLY: Route passthemoney trades to this specific channel")
-@app_commands.checks.has_permissions(administrator=True)
-async def ptmserver(interaction: discord.Interaction):
-    await interaction.response.send_modal(PTMServerModal())
-
-
-async def broadcast_ptm_to_channels(embed: discord.Embed, wallet: str):
-    """Sends the alert embed to all channels registered via /ptmserver, passthemoney wallet only."""
-    if not PTM_WALLET_LOWER or wallet.lower() != PTM_WALLET_LOWER:
-        return
-
-    data = get_data()
-    ptm_channels = data.get("__ptm_channels__", [])
-
-    for channel_id in ptm_channels:
-        channel = bot.get_channel(int(channel_id))
-
-        if channel is None:
-            try:
-                channel = await bot.fetch_channel(int(channel_id))
-            except Exception:
-                continue
-
-        if channel:
-            try:
-                await channel.send(embed=embed)
-            except discord.HTTPException as exc:
-                log.error("Failed to send PTM alert to channel %s: %s", channel_id, exc)
 
 
 bot.run(token)

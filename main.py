@@ -2207,8 +2207,8 @@ async def editbet(interaction: discord.Interaction, bet_id: str, sport: Choice[s
     old_bet_data = None
 
     for key, bets in data.items():
-        if key.startswith(guild_prefix):
-            found = next((b for b in bets if b['bet_id'] == bet_id), None)
+        if key.startswith(guild_prefix) and isinstance(bets, list):
+            found = next((b for b in bets if b.get('bet_id') == bet_id), None)
             if found:
                 target_user_key = key
                 old_bet_data = found
@@ -2217,27 +2217,55 @@ async def editbet(interaction: discord.Interaction, bet_id: str, sport: Choice[s
     if not old_bet_data:
         return await interaction.followup.send(f"❌ Bet ID `{bet_id}` not found.", ephemeral=True)
 
+    # Keys look like "<guild_id>_<user_id>", but transferred/unresolved bets can be
+    # parked under keys like "<guild_id>_unresolved_<name>" — those have no real member.
+    key_suffix = target_user_key[len(guild_prefix):]
+    owner_id = int(key_suffix) if key_suffix.isdigit() else None
+
     is_admin = interaction.user.guild_permissions.administrator
     is_staff = any(r.name.lower() in ['mod', 'staff', 'admin'] for r in interaction.user.roles)
-    is_owner = str(interaction.user.id) in target_user_key
+    is_owner = owner_id is not None and owner_id == interaction.user.id
 
     if not (is_owner or is_admin or is_staff):
         return await interaction.followup.send("❌ You don't have permission to edit this bet.", ephemeral=True)
 
-    data[target_user_key] = [b for b in data[target_user_key] if b['bet_id'] != bet_id]
+    owner_member = None
+    if owner_id is not None:
+        owner_member = interaction.guild.get_member(owner_id)
+        if owner_member is None:
+            try:
+                owner_member = await interaction.guild.fetch_member(owner_id)
+            except discord.HTTPException:
+                owner_member = None
+
+    owner_name = owner_member.display_name if owner_member else old_bet_data.get("user_name", "Unknown")
+
+    data[target_user_key] = [b for b in data[target_user_key] if b.get('bet_id') != bet_id]
 
     new_bet_id = str(uuid.uuid4())[:8]
     decimal_odds = convert_to_decimal(new_odds)
     display_odds = format_odds(new_odds)
 
-    owner_id = int(target_user_key.split("_")[1])
-    owner_member = interaction.guild.get_member(owner_id) or await interaction.guild.fetch_member(owner_id)
+    # Keep whatever the bet was already graded as, and re-grade the payout off the new
+    # units/odds so editing a settled bet doesn't silently wipe its P/L.
+    old_status = old_bet_data.get("status", "Pending")
+    if old_status == "Win":
+        new_profit = round((new_units * decimal_odds) - new_units, 2)
+    elif old_status == "Loss":
+        new_profit = -float(new_units)
+    elif old_status in ("Pending", "Void", "Push"):
+        new_profit = 0.0
+    else:
+        new_profit = old_bet_data.get("profit", 0.0)
 
     new_bet = {
         "bet_id": new_bet_id, "sport": sport.value, "pick": new_pick,
         "units": new_units, "odds": decimal_odds, "original_odds": new_odds,
-        "status": "Pending", "profit": 0.0, "user_name": owner_member.display_name,
-        "timestamp": datetime.datetime.now().isoformat()
+        "status": old_status, "profit": new_profit, "user_name": owner_name,
+        "timestamp": old_bet_data.get(
+            "timestamp",
+            datetime.datetime.now(get_guild_tz(interaction.guild.id)).isoformat()
+        )
     }
 
     data[target_user_key].append(new_bet)
@@ -2258,12 +2286,17 @@ async def editbet(interaction: discord.Interaction, bet_id: str, sport: Choice[s
         description=f"**{new_pick}** • `{new_units}u` • `{display_odds}`"
     )
     embed.set_author(
-        name=f"{owner_member.display_name}'s {sport.value} Bet (Edited)",
-        icon_url=owner_member.display_avatar.url
+        name=f"{owner_name}'s {sport.value} Bet (Edited)",
+        icon_url=owner_member.display_avatar.url if owner_member else None
     )
-    embed.set_footer(text=f"ID: {new_bet_id} • {interaction.created_at.strftime('%I:%M %p')}")
+    local_time = interaction.created_at.astimezone(get_guild_tz(interaction.guild.id))
+    embed.set_footer(text=f"ID: {new_bet_id} • {local_time.strftime('%I:%M %p')}")
 
-    await interaction.channel.send(embed=embed)
+    try:
+        await interaction.channel.send(embed=embed)
+    except discord.HTTPException as exc:
+        log.error("Failed to post edited bet slip: %s", exc)
+
     await interaction.followup.send(f"✅ Bet `{bet_id}` replaced with `{new_bet_id}`.", ephemeral=True)
 
 

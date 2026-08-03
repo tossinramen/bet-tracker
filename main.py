@@ -1523,15 +1523,56 @@ class PendingBetView(ui.View):
 
 
 class LeaderboardView(ui.View):
-    def __init__(self, all_data, guild_id, guild_name):
+    MAX_WEEKS_BACK = 4  
+
+    def __init__(self, all_data, guild_id, guild_name, timeframe="All-Time", week_offset=0):
         super().__init__(timeout=60)
         self.all_data = all_data
         self.guild_id = guild_id
         self.guild_name = guild_name
         self.current_page = 0
         self.per_page = 10
-        self.timeframe = "All-Time"
-        self.sport_filter = "All Sports" 
+        self.timeframe = timeframe
+        self.sport_filter = "All Sports"
+        self.week_offset = week_offset
+        
+        self.guild_tz = get_guild_tz(guild_id)
+        self._refresh_week_options()
+
+    def _week_bounds(self, offset: int = 0):
+        """Monday 00:00 → Sunday 23:59:59 in guild time, `offset` weeks back from now."""
+        now = datetime.datetime.now(self.guild_tz)
+        week_start = (now - datetime.timedelta(days=now.weekday() + 7 * offset)).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        return week_start, week_start + datetime.timedelta(days=6, hours=23, minutes=59, seconds=59)
+
+    def _week_span(self, offset: int) -> str:
+        start, end = self._week_bounds(offset)
+        return f"{start.strftime('%b %d')} – {end.strftime('%b %d')}"
+
+    def _week_label(self, offset: int) -> str:
+        if offset == 0:
+            return f"This week ({self._week_span(offset)})"
+        if offset == 1:
+            return f"Last week ({self._week_span(offset)})"
+        return f"{offset} weeks ago ({self._week_span(offset)})"
+
+    def _refresh_week_options(self) -> None:
+        """Week labels carry real dates, so they have to be built per-view, not at import."""
+        self.select_week.options = [
+            discord.SelectOption(
+                label=self._week_label(i)[:100],
+                value=str(i),
+                default=(i == self.week_offset),
+            )
+            for i in range(self.MAX_WEEKS_BACK + 1)
+        ]
+
+    def _timeframe_label(self) -> str:
+        if self.timeframe == "Weekly":
+            return f"weekly · {self._week_span(self.week_offset)}"
+        return self.timeframe.lower()
 
     async def on_error(self, interaction: discord.Interaction, error: Exception, item: ui.Item):
         log.error(f"UI Component Error in {item}: {error}")
@@ -1546,16 +1587,12 @@ class LeaderboardView(ui.View):
         server_stats = []
         
         
-        guild_tz = get_guild_tz(self.guild_id) 
-        
-        now = datetime.datetime.now(guild_tz)
-        days_since_monday = now.weekday()
-        week_start = (now - datetime.timedelta(days=days_since_monday)).replace(
-            hour=0, minute=0, second=0, microsecond=0
-        )
-        week_end = week_start + datetime.timedelta(days=6, hours=23, minutes=59, seconds=59)
+        guild_tz = self.guild_tz
 
-    
+        now = datetime.datetime.now(guild_tz)
+        week_start, week_end = self._week_bounds(self.week_offset)
+
+
         month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
 
         for key, user_bets in self.all_data.items():
@@ -1615,7 +1652,7 @@ class LeaderboardView(ui.View):
         embed = discord.Embed(
             title=f"🏆 {self.guild_name} Leaderboard",
             color=discord.Color.red(),
-            description=f"Showing rankings for **{self.timeframe.lower()}** ({self.sport_filter})."
+            description=f"Showing rankings for **{self._timeframe_label()}** ({self.sport_filter})."
         )
 
         leaderboard_text = ""
@@ -1640,22 +1677,33 @@ class LeaderboardView(ui.View):
         self.current_page = 0
         await interaction.response.edit_message(embed=self.create_embed(), view=self)
 
-   
+
     @ui.select(placeholder="Filter by Sport", options=[discord.SelectOption(label="All Sports", emoji="🎮")] + [
-        discord.SelectOption(label=s, value=s) for s in SPORTS_LIST[:24] 
+        discord.SelectOption(label=s, value=s) for s in SPORTS_LIST[:24]
     ], row=1)
     async def select_sport(self, interaction: discord.Interaction, select: ui.Select):
         self.sport_filter = select.values[0]
         self.current_page = 0
         await interaction.response.edit_message(embed=self.create_embed(), view=self)
 
-    @ui.button(label="⬅️", style=discord.ButtonStyle.gray, row=2)
+   
+    @ui.select(placeholder="Jump to a week", options=[
+        discord.SelectOption(label="This week", value="0")
+    ], row=2)
+    async def select_week(self, interaction: discord.Interaction, select: ui.Select):
+        self.week_offset = int(select.values[0])
+        self.timeframe = "Weekly"  
+        self.current_page = 0
+        self._refresh_week_options()
+        await interaction.response.edit_message(embed=self.create_embed(), view=self)
+
+    @ui.button(label="⬅️", style=discord.ButtonStyle.gray, row=3)
     async def previous(self, interaction: discord.Interaction, button: ui.Button):
         if self.current_page > 0:
             self.current_page -= 1
             await interaction.response.edit_message(embed=self.create_embed(), view=self)
 
-    @ui.button(label="➡️", style=discord.ButtonStyle.gray, row=2)
+    @ui.button(label="➡️", style=discord.ButtonStyle.gray, row=3)
     async def next(self, interaction: discord.Interaction, button: ui.Button):
         stats = self.get_filtered_stats()
         if (self.current_page + 1) * self.per_page < len(stats):
@@ -2217,8 +2265,7 @@ async def editbet(interaction: discord.Interaction, bet_id: str, sport: Choice[s
     if not old_bet_data:
         return await interaction.followup.send(f"❌ Bet ID `{bet_id}` not found.", ephemeral=True)
 
-    # Keys look like "<guild_id>_<user_id>", but transferred/unresolved bets can be
-    # parked under keys like "<guild_id>_unresolved_<name>" — those have no real member.
+
     key_suffix = target_user_key[len(guild_prefix):]
     owner_id = int(key_suffix) if key_suffix.isdigit() else None
 
@@ -2246,8 +2293,7 @@ async def editbet(interaction: discord.Interaction, bet_id: str, sport: Choice[s
     decimal_odds = convert_to_decimal(new_odds)
     display_odds = format_odds(new_odds)
 
-    # Keep whatever the bet was already graded as, and re-grade the payout off the new
-    # units/odds so editing a settled bet doesn't silently wipe its P/L.
+
     old_status = old_bet_data.get("status", "Pending")
     if old_status == "Win":
         new_profit = round((new_units * decimal_odds) - new_units, 2)
@@ -2353,6 +2399,27 @@ async def leaderboard(interaction: discord.Interaction):
         return await interaction.followup.send("No bets recorded for this server yet.", ephemeral=True)
 
     await interaction.followup.send(embed=view.create_embed(), view=view)
+
+@bot.tree.command(name="weekly", description="Show the weekly leaderboard (Mon–Sun), current or a past week")
+@app_commands.describe(weeks_ago="0 = this week, 1 = last week, up to 4 weeks back")
+async def weekly(interaction: discord.Interaction, weeks_ago: app_commands.Range[int, 0, LeaderboardView.MAX_WEEKS_BACK] = 0):
+    await interaction.response.defer()
+
+    data = get_data()
+    guild_prefix = f"{interaction.guild.id}_"
+    has_bets = any(
+        key.startswith(guild_prefix) and isinstance(bets, list) and bets
+        for key, bets in data.items()
+    )
+    if not has_bets:
+        return await interaction.followup.send("No bets recorded for this server yet.", ephemeral=True)
+
+    view = LeaderboardView(
+        data, interaction.guild.id, interaction.guild.name,
+        timeframe="Weekly", week_offset=weeks_ago,
+    )
+    await interaction.followup.send(embed=view.create_embed(), view=view)
+
 
 @bot.tree.command(name="serverstats", description="View overall betting statistics for the entire server")
 async def serverstats(interaction: discord.Interaction):
@@ -2535,7 +2602,9 @@ async def help(interaction: discord.Interaction):
         "📋 **/history (@user) [sport]**\n"
         "View a list of bets. You can filter by a specific sport.\n\n"
         "🏆 **/leaderboard**\n"
-        "View rankings. Toggle between All-Time, Weekly, and Monthly.\n\n"
+        "View rankings. Toggle between All-Time, Weekly, and Monthly, and jump back up to 4 weeks.\n\n"
+        "📅 **/weekly (weeks_ago)**\n"
+        "Jump straight to the weekly board. `weeks_ago:1` shows last week, up to 4 weeks back.\n\n"
         "💸 **/cashout [id] [payout/odds]**\n"
         "Settle a bet early before the match officially ends.\n\n"
         "✏️ **/editbet [id] [sport] [pick] [units] [odds] (@user)**\n"

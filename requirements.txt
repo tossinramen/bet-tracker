@@ -4,3 +4,4 @@ aiohttp
 requests
 websockets
 eth-abi
+matplotlib

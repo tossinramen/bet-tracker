@@ -1,5 +1,6 @@
 import asyncio
 import datetime
+import io
 import json
 import logging
 import os
@@ -15,6 +16,14 @@ from discord.ext import commands, tasks
 from dotenv import load_dotenv
 import concurrent.futures
 import traceback
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.dates as mdates
+from matplotlib.backends.backend_agg import FigureCanvasAgg
+from matplotlib.figure import Figure
+from matplotlib.ticker import FuncFormatter, MaxNLocator
 
 load_dotenv()
 
@@ -211,7 +220,13 @@ def get_guild_tz(guild_id: int | str) -> ZoneInfo:
         return ZoneInfo(tz_str)
     except Exception:
         return ZoneInfo("America/New_York")
-    
+
+
+def stamp_settled(bet: dict, guild_id: int | str) -> None:
+    """Record when a bet was graded, so /serverpnl can plot P/L at the moment it
+    was realised rather than at the moment the bet was placed."""
+    bet["settled_at"] = datetime.datetime.now(get_guild_tz(guild_id)).isoformat()
+
 
 
 
@@ -1356,6 +1371,7 @@ class CashoutModal(ui.Modal, title="Cash Out Bet"):
             if b['bet_id'] == bet['bet_id']:
                 b['status'] = "Cashed Out"
                 b['profit'] = actual_profit
+                stamp_settled(b, interaction.guild.id)
                 break
         save_data(data)
 
@@ -1450,6 +1466,7 @@ class PendingBetView(ui.View):
             if b['bet_id'] == bet['bet_id']:
                 b['status'] = status
                 b['profit'] = profit
+                stamp_settled(b, interaction.guild.id)
                 break
         save_data(data)
 
@@ -2121,6 +2138,7 @@ async def on_raw_reaction_add(payload):
             elif emoji == "⏹️":
                 found_bet["status"], found_bet["profit"] = "Void", 0.0
 
+            stamp_settled(found_bet, payload.guild_id)
             save_data(data)
             await channel.send(f"📊 Bet `{bet_id}` settled as **{found_bet['status']}** by {payload.member.display_name}!", delete_after=5)
 
@@ -2144,6 +2162,7 @@ async def on_raw_reaction_remove(payload):
                     if b["bet_id"] == bet_id:
                         b["status"] = "Pending"
                         b["profit"] = 0.0
+                        b.pop("settled_at", None)
                         save_data(data)
                         await channel.send(f"🔄 Bet `{bet_id}` set back to **Pending**.", delete_after=5)
                         break
@@ -2314,6 +2333,10 @@ async def editbet(interaction: discord.Interaction, bet_id: str, sport: Choice[s
         )
     }
 
+    
+    if old_bet_data.get("settled_at"):
+        new_bet["settled_at"] = old_bet_data["settled_at"]
+
     data[target_user_key].append(new_bet)
     save_data(data)
 
@@ -2376,6 +2399,7 @@ async def cashout(interaction: discord.Interaction, bet_id: str, payout_amount: 
 
     bet_to_pull["status"] = "Cashed Out"
     bet_to_pull["profit"] = actual_profit
+    stamp_settled(bet_to_pull, interaction.guild.id)
     save_data(data)
 
     color = discord.Color.blue() if actual_profit >= 0 else discord.Color.orange()
@@ -2480,6 +2504,309 @@ async def serverstats(interaction: discord.Interaction):
 
     await interaction.followup.send(embed=embed)
 
+
+
+PNL_RANGES: dict[str, datetime.timedelta | None] = {
+    "1D": datetime.timedelta(days=1),
+    "7D": datetime.timedelta(days=7),
+    "1M": datetime.timedelta(days=30),
+    "6M": datetime.timedelta(days=182),
+    "1Y": datetime.timedelta(days=365),
+    "ALL": None,
+}
+
+SETTLED_STATUSES = ("Win", "Loss", "Cashed Out", "Void")
+
+
+CHART_BG = "#1a1a19"
+CHART_INK = "#ffffff"
+CHART_MUTED = "#898781"
+CHART_GRID = "#2c2c2a"
+CHART_UP = "#0ca30c"
+CHART_DOWN = "#d03b3b"
+
+
+def bet_settle_time(bet: dict, tz: ZoneInfo) -> datetime.datetime | None:
+    """When a bet's profit hit the books.
+
+    Falls back to the placement timestamp for bets graded before `settled_at`
+    was recorded, so the curve still covers the full history.
+    """
+    raw = bet.get("settled_at") or bet.get("timestamp")
+    if not raw:
+        return None
+    try:
+        dt = datetime.datetime.fromisoformat(str(raw))
+    except (TypeError, ValueError):
+        return None
+    return dt.replace(tzinfo=tz) if dt.tzinfo is None else dt.astimezone(tz)
+
+
+def collect_settled_bets(data: dict, guild_id: int | str, tz: ZoneInfo) -> list[tuple[datetime.datetime, dict]]:
+    """Every graded bet in the guild, oldest first, paired with its settle time."""
+    prefix = f"{guild_id}_"
+    events: list[tuple[datetime.datetime, dict]] = []
+
+    for key, bets in data.items():
+        if not key.startswith(prefix) or not isinstance(bets, list):
+            continue
+        for b in bets:
+            if b.get("status") not in SETTLED_STATUSES:
+                continue
+            when = bet_settle_time(b, tz)
+            if when is not None:
+                events.append((when, b))
+
+    events.sort(key=lambda e: e[0])
+    return events
+
+
+def build_pnl_window(
+    events: list[tuple[datetime.datetime, dict]], range_key: str, tz: ZoneInfo
+) -> tuple[list[tuple[datetime.datetime, float]], dict]:
+    """Cumulative P/L curve plus summary stats for one time range.
+
+    Points run from the window's left edge to now, so the line always spans the
+    full plot even when nothing settled recently. Stats cover the window only,
+    except `total`, which stays all-time.
+    """
+    now = datetime.datetime.now(tz)
+    span = PNL_RANGES[range_key]
+    cutoff = now - span if span else None
+
+    points: list[tuple[datetime.datetime, float]] = []
+    window_bets: list[dict] = []
+    running = 0.0
+
+    for when, bet in events:
+        profit = float(bet.get("profit", 0.0) or 0.0)
+
+       
+        if cutoff is not None and when < cutoff:
+            running += profit
+            continue
+
+        if not points:
+            points.append((cutoff if cutoff is not None else when, running))
+
+        running += profit
+        points.append((when, running))
+        window_bets.append(bet)
+
+    if not points:
+        
+        left = cutoff if cutoff is not None else now - datetime.timedelta(days=1)
+        points.append((left, running))
+    points.append((now, running))
+
+    wins = sum(1 for b in window_bets if b.get("status") == "Win")
+    losses = sum(1 for b in window_bets if b.get("status") == "Loss")
+    staked = sum(
+        float(b.get("units", 0.0) or 0.0) for b in window_bets if b.get("status") != "Void"
+    )
+    change = points[-1][1] - points[0][1]
+    settled = wins + losses
+
+    stats = {
+        "total": running,
+        "change": change,
+        "wins": wins,
+        "losses": losses,
+        "staked": staked,
+        "count": len(window_bets),
+        "winrate": (wins / settled * 100) if settled else 0.0,
+        "roi": (change / staked * 100) if staked > 0 else 0.0,
+    }
+    return points, stats
+
+
+def render_pnl_chart(points: list[tuple[datetime.datetime, float]], stats: dict, range_key: str) -> bytes:
+    """Rasterise the equity curve to a PNG.
+
+    Pure CPU and pyplot-free (so it is thread-safe) — call it in an executor.
+    """
+    xs = [p[0].replace(tzinfo=None) for p in points]
+    ys = [p[1] for p in points]
+    color = CHART_UP if stats["change"] >= 0 else CHART_DOWN
+
+    fig = Figure(figsize=(9, 3.6), dpi=160, facecolor=CHART_BG)
+    FigureCanvasAgg(fig)
+    ax = fig.add_subplot(111)
+    ax.set_facecolor(CHART_BG)
+
+    
+    ax.step(xs, ys, where="post", color=color, linewidth=1.8, solid_joinstyle="round", zorder=3)
+
+    low, high = min(ys), max(ys)
+    pad = (high - low) * 0.15 or 1.0
+    floor, ceiling = low - pad, high + pad
+    ax.set_ylim(floor, ceiling)
+
+    left, right = xs[0], xs[-1]
+    if left == right:
+        right = left + datetime.timedelta(hours=1)
+    ax.set_xlim(left, right)
+
+    ax.fill_between(xs, ys, floor, step="post", color=color, alpha=0.16, linewidth=0, zorder=2)
+
+   
+    ax.axhline(ys[0], color=CHART_MUTED, linewidth=0.9, linestyle=(0, (4, 4)), alpha=0.7, zorder=1)
+
+    ax.grid(True, axis="y", color=CHART_GRID, linewidth=0.8)
+    ax.set_axisbelow(True)
+    for side in ("top", "right", "left"):
+        ax.spines[side].set_visible(False)
+    ax.spines["bottom"].set_color(CHART_GRID)
+
+    ax.tick_params(colors=CHART_MUTED, labelsize=8, length=0, pad=6)
+
+    ax.yaxis.set_major_locator(MaxNLocator(nbins=6, steps=[1, 2, 5, 10]))
+
+    def unit_tick(value, _pos):
+
+        ticks = ax.get_yticks()
+        step = min((abs(b - a) for a, b in zip(ticks, ticks[1:])), default=1.0)
+        decimals = 0 if step >= 1 else 1 if step >= 0.1 else 2
+        if abs(value) < step / 100:
+            return "0u"
+        return f"{value:+,.{decimals}f}u"
+
+    ax.yaxis.set_major_formatter(FuncFormatter(unit_tick))
+
+    locator = mdates.AutoDateLocator(minticks=3, maxticks=7)
+    ax.xaxis.set_major_locator(locator)
+    ax.xaxis.set_major_formatter(mdates.ConciseDateFormatter(locator))
+    ax.xaxis.get_offset_text().set_color(CHART_MUTED)
+    ax.xaxis.get_offset_text().set_fontsize(8)
+
+    ax.annotate(
+        f"{ys[-1]:+,.2f}u",
+        xy=(xs[-1], ys[-1]),
+        xytext=(-6, 8),
+        textcoords="offset points",
+        ha="right",
+        color=color,
+        fontsize=10,
+        fontweight="bold",
+        zorder=4,
+    )
+    ax.set_title(
+        f"Cumulative Server P/L · {'All-Time' if range_key == 'ALL' else f'Past {range_key}'}",
+        color=CHART_INK,
+        fontsize=11,
+        loc="left",
+        pad=12,
+    )
+
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", facecolor=CHART_BG, bbox_inches="tight", pad_inches=0.3)
+    return buf.getvalue()
+
+
+class PnLRangeButton(ui.Button):
+    def __init__(self, range_key: str, selected: bool, row: int):
+        super().__init__(
+            label=range_key,
+            style=discord.ButtonStyle.primary if selected else discord.ButtonStyle.secondary,
+            row=row,
+        )
+        self.range_key = range_key
+
+    async def callback(self, interaction: discord.Interaction):
+        await self.view.set_range(interaction, self.range_key)
+
+
+class ServerPnLView(ui.View):
+    def __init__(self, guild: discord.Guild, events: list, tz: ZoneInfo, range_key: str = "ALL"):
+        super().__init__(timeout=180)
+        self.guild = guild
+        self.events = events
+        self.tz = tz
+        self.range_key = range_key
+        self.message = None
+        self._render = 0
+        self._sync_buttons()
+
+    def _sync_buttons(self) -> None:
+        self.clear_items()
+        for i, key in enumerate(PNL_RANGES):
+            self.add_item(PnLRangeButton(key, key == self.range_key, row=0 if i < 5 else 1))
+
+    def _build_embed(self, stats: dict) -> discord.Embed:
+        color = CHART_UP if stats["change"] >= 0 else CHART_DOWN
+        label = "All-Time" if self.range_key == "ALL" else f"Past {self.range_key}"
+
+        embed = discord.Embed(
+            title=f"📈 {self.guild.name} — Server P/L",
+            color=discord.Color.from_str(color),
+        )
+        embed.add_field(name="Net P/L (All-Time)", value=f"`{stats['total']:+,.2f}u`", inline=True)
+        embed.add_field(name=f"Change ({label})", value=f"`{stats['change']:+,.2f}u`", inline=True)
+        embed.add_field(name="ROI", value=f"`{stats['roi']:+.1f}%`", inline=True)
+        embed.add_field(name="Record", value=f"`{stats['wins']}W-{stats['losses']}L`", inline=True)
+        embed.add_field(name="Win Rate", value=f"`{stats['winrate']:.1f}%`", inline=True)
+        embed.add_field(name="Units Wagered", value=f"`{stats['staked']:,.2f}u`", inline=True)
+        embed.set_footer(
+            text=f"{stats['count']} bets graded in range • times in {self.tz.key}"
+        )
+        return embed
+
+    async def build(self) -> tuple[discord.Embed, discord.File]:
+        points, stats = build_pnl_window(self.events, self.range_key, self.tz)
+        png = await asyncio.get_event_loop().run_in_executor(
+            None, render_pnl_chart, points, stats, self.range_key
+        )
+
+        
+        self._render += 1
+        filename = f"serverpnl_{self.range_key.lower()}_{self._render}.png"
+
+        embed = self._build_embed(stats)
+        embed.set_image(url=f"attachment://{filename}")
+        return embed, discord.File(io.BytesIO(png), filename=filename)
+
+    async def set_range(self, interaction: discord.Interaction, range_key: str) -> None:
+        if range_key == self.range_key:
+            return await interaction.response.defer()
+
+        self.range_key = range_key
+        self._sync_buttons()
+        await interaction.response.defer()
+
+        embed, file = await self.build()
+        await interaction.edit_original_response(embed=embed, attachments=[file], view=self)
+
+    async def on_timeout(self) -> None:
+        for item in self.children:
+            item.disabled = True
+        if self.message:
+            try:
+                await self.message.edit(view=self)
+            except discord.HTTPException:
+                pass
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception, item: ui.Item):
+        log.error("Server P/L view error in %s: %s", item, error)
+        traceback.print_exception(type(error), error, error.__traceback__)
+
+
+@bot.tree.command(name="serverpnl", description="Graph the server's cumulative Profit/Loss over time")
+async def serverpnl(interaction: discord.Interaction):
+    await interaction.response.defer()
+
+    tz = get_guild_tz(interaction.guild.id)
+    events = collect_settled_bets(get_data(), interaction.guild.id, tz)
+
+    if not events:
+        return await interaction.followup.send(
+            "📉 No settled bets in this server yet — nothing to graph.", ephemeral=True
+        )
+
+    view = ServerPnLView(interaction.guild, events, tz)
+    embed, file = await view.build()
+    view.message = await interaction.followup.send(embed=embed, file=file, view=view)
+
+
 @bot.tree.command(name="profile", description="View a bettor's full profile and sport stats")
 async def profile(interaction: discord.Interaction, user: discord.Member = None):
     await interaction.response.defer() 
@@ -2573,6 +2900,10 @@ async def edithistory(interaction: discord.Interaction, bet_id: str, new_pick: s
         "pick": new_pick, "units": new_units, "original_odds": new_odds,
         "odds": decimal_odds, "status": status.value, "profit": round(result_units, 2)
     })
+    if status.value == "Pending":
+        bet_to_fix.pop("settled_at", None)
+    else:
+        stamp_settled(bet_to_fix, interaction.guild.id)
     save_data(data)
 
     owner_name = bet_to_fix.get('user_name', 'Unknown')
@@ -2624,6 +2955,8 @@ async def help(interaction: discord.Interaction):
         "Configure limits for units and odds thresholds on this server.\n\n"
         "📊 **/serverstats**\n"
         "View total server record, win %, ROI %, units wagered, and the server leader.\n\n"
+        "📈 **/serverpnl**\n"
+        "Graph the server's cumulative P/L over time. Switch ranges with the 1D/7D/1M/6M/1Y/ALL buttons.\n\n"
         "📣 **/tail @user**\n"
         "Get a private DM whenever that user posts a bet. Run again on the same user to untail."
     )

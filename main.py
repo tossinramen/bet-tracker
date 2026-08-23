@@ -222,6 +222,54 @@ def get_guild_tz(guild_id: int | str) -> ZoneInfo:
         return ZoneInfo("America/New_York")
 
 
+SETTLE_LOOKS = {
+    "Win": ("✅", discord.Color.green()),
+    "Loss": ("❌", discord.Color.red()),
+    "Void": ("⏹️", discord.Color.light_grey()),
+    "Cashed Out": ("💰", discord.Color.blue()),
+}
+
+
+def tailers_of(data: dict, user_key: str) -> list[str]:
+    """Snapshot of who is tailing this bettor, safe to hand to a background task."""
+    return list(data.get("__tails__", {}).get(user_key, []))
+
+
+async def notify_tailers_settled(guild: discord.Guild, bet: dict, tailers: list[str]) -> None:
+    """DM everyone tailing a bettor with how their bet finished."""
+    if not tailers:
+        return
+
+    status = bet.get("status", "Settled")
+    emoji, color = SETTLE_LOOKS.get(status, ("📊", discord.Color.greyple()))
+    profit = float(bet.get("profit", 0.0) or 0.0)
+    bettor = bet.get("user_name", "Someone")
+    sport = bet.get("sport", "")
+
+    try:
+        display_odds = format_odds(float(bet.get("original_odds", bet.get("odds", 1.0))))
+    except (TypeError, ValueError):
+        display_odds = str(bet.get("odds", "?"))
+
+    embed = discord.Embed(
+        color=color,
+        description=f"**{bet.get('pick', 'Unknown')}** • `{bet.get('units', '?')}u` • `{display_odds}`",
+    )
+    embed.set_author(name=f"{emoji} {bettor}'s {sport} bet settled: {status}".replace("  ", " "))
+    embed.add_field(name="Result", value=f"**{profit:+.2f}u**", inline=True)
+    embed.set_footer(text=f"ID: {bet.get('bet_id', '?')} • {guild.name}")
+
+    for tailer_id in tailers:
+        try:
+            tailer = await bot.fetch_user(int(tailer_id))
+            await tailer.send(
+                content=f"{emoji} **{bettor}**'s bet settled as **{status}** ({profit:+.2f}u).",
+                embed=embed,
+            )
+        except Exception:
+            pass
+
+
 def stamp_settled(bet: dict, guild_id: int | str) -> None:
     """Record when a bet was graded, so /serverpnl can plot P/L at the moment it
     was realised rather than at the moment the bet was placed."""
@@ -1367,13 +1415,20 @@ class CashoutModal(ui.Modal, title="Cash Out Bet"):
             return await interaction.response.send_message("❌ Provide either a payout amount or odds.", ephemeral=True)
 
         data = get_data()
+        settled_row = None
         for b in data.get(user_key, []):
             if b['bet_id'] == bet['bet_id']:
                 b['status'] = "Cashed Out"
                 b['profit'] = actual_profit
                 stamp_settled(b, interaction.guild.id)
+                settled_row = dict(b)
                 break
         save_data(data)
+
+        if settled_row:
+            asyncio.create_task(notify_tailers_settled(
+                interaction.guild, settled_row, tailers_of(data, user_key)
+            ))
 
         bet_id = bet['bet_id']
         self.pending_view.pending_bets.pop(self.pending_view.current_index)
@@ -1462,13 +1517,20 @@ class PendingBetView(ui.View):
             )
 
         data = get_data()
+        settled_row = None
         for b in data.get(user_key, []):
             if b['bet_id'] == bet['bet_id']:
                 b['status'] = status
                 b['profit'] = profit
                 stamp_settled(b, interaction.guild.id)
+                settled_row = dict(b)
                 break
         save_data(data)
+
+        if settled_row:
+            asyncio.create_task(notify_tailers_settled(
+                interaction.guild, settled_row, tailers_of(data, user_key)
+            ))
 
         bet_id = bet['bet_id']
         self.pending_bets.pop(self.current_index)
@@ -2140,6 +2202,10 @@ async def on_raw_reaction_add(payload):
 
             stamp_settled(found_bet, payload.guild_id)
             save_data(data)
+
+            asyncio.create_task(notify_tailers_settled(
+                channel.guild, dict(found_bet), tailers_of(data, target_user_key)
+            ))
             await channel.send(f"📊 Bet `{bet_id}` settled as **{found_bet['status']}** by {payload.member.display_name}!", delete_after=5)
 
 
@@ -2402,6 +2468,10 @@ async def cashout(interaction: discord.Interaction, bet_id: str, payout_amount: 
     stamp_settled(bet_to_pull, interaction.guild.id)
     save_data(data)
 
+    asyncio.create_task(notify_tailers_settled(
+        interaction.guild, dict(bet_to_pull), tailers_of(data, user_key)
+    ))
+
     color = discord.Color.blue() if actual_profit >= 0 else discord.Color.orange()
     embed = discord.Embed(title="💰 BET CASHED OUT", color=color)
     embed.add_field(name="Event", value=f"`{bet_to_pull['pick']}`", inline=False)
@@ -2542,13 +2612,24 @@ def bet_settle_time(bet: dict, tz: ZoneInfo) -> datetime.datetime | None:
     return dt.replace(tzinfo=tz) if dt.tzinfo is None else dt.astimezone(tz)
 
 
-def collect_settled_bets(data: dict, guild_id: int | str, tz: ZoneInfo) -> list[tuple[datetime.datetime, dict]]:
-    """Every graded bet in the guild, oldest first, paired with its settle time."""
+def collect_settled_bets(
+    data: dict, guild_id: int | str, tz: ZoneInfo, user_id: int | str | None = None
+) -> list[tuple[datetime.datetime, dict]]:
+    """Every graded bet in the guild, oldest first, paired with its settle time.
+
+    Pass `user_id` to narrow the curve to a single bettor.
+    """
     prefix = f"{guild_id}_"
+    only_key = f"{guild_id}_{user_id}" if user_id is not None else None
     events: list[tuple[datetime.datetime, dict]] = []
 
     for key, bets in data.items():
-        if not key.startswith(prefix) or not isinstance(bets, list):
+        if only_key is not None:
+            if key != only_key:
+                continue
+        elif not key.startswith(prefix):
+            continue
+        if not isinstance(bets, list):
             continue
         for b in bets:
             if b.get("status") not in SETTLED_STATUSES:
@@ -2620,7 +2701,9 @@ def build_pnl_window(
     return points, stats
 
 
-def render_pnl_chart(points: list[tuple[datetime.datetime, float]], stats: dict, range_key: str) -> bytes:
+def render_pnl_chart(
+    points: list[tuple[datetime.datetime, float]], stats: dict, range_key: str, chart_title: str
+) -> bytes:
     """Rasterise the equity curve to a PNG.
 
     Pure CPU and pyplot-free (so it is thread-safe) — call it in an executor.
@@ -2691,7 +2774,7 @@ def render_pnl_chart(points: list[tuple[datetime.datetime, float]], stats: dict,
         zorder=4,
     )
     ax.set_title(
-        f"Cumulative Server P/L · {'All-Time' if range_key == 'ALL' else f'Past {range_key}'}",
+        f"{chart_title} · {'All-Time' if range_key == 'ALL' else f'Past {range_key}'}",
         color=CHART_INK,
         fontsize=11,
         loc="left",
@@ -2716,12 +2799,33 @@ class PnLRangeButton(ui.Button):
         await self.view.set_range(interaction, self.range_key)
 
 
-class ServerPnLView(ui.View):
-    def __init__(self, guild: discord.Guild, events: list, tz: ZoneInfo, range_key: str = "ALL"):
+def chart_safe_name(name: str) -> str:
+    """matplotlib's default font has no emoji glyphs, which would draw as tofu."""
+    cleaned = "".join(c for c in name if ord(c) <= 0xFFFF).strip()
+    return cleaned or "Bettor"
+
+
+class PnLView(ui.View):
+    """Range-switchable P/L curve, shared by /serverpnl and /personalpnl."""
+
+    def __init__(
+        self,
+        *,
+        title: str,
+        chart_title: str,
+        file_prefix: str,
+        events: list,
+        tz: ZoneInfo,
+        thumbnail: str | None = None,
+        range_key: str = "ALL",
+    ):
         super().__init__(timeout=180)
-        self.guild = guild
+        self.title = title
+        self.chart_title = chart_title
+        self.file_prefix = file_prefix
         self.events = events
         self.tz = tz
+        self.thumbnail = thumbnail
         self.range_key = range_key
         self.message = None
         self._render = 0
@@ -2736,10 +2840,9 @@ class ServerPnLView(ui.View):
         color = CHART_UP if stats["change"] >= 0 else CHART_DOWN
         label = "All-Time" if self.range_key == "ALL" else f"Past {self.range_key}"
 
-        embed = discord.Embed(
-            title=f"📈 {self.guild.name} — Server P/L",
-            color=discord.Color.from_str(color),
-        )
+        embed = discord.Embed(title=self.title, color=discord.Color.from_str(color))
+        if self.thumbnail:
+            embed.set_thumbnail(url=self.thumbnail)
         embed.add_field(name="Net P/L (All-Time)", value=f"`{stats['total']:+,.2f}u`", inline=True)
         embed.add_field(name=f"Change ({label})", value=f"`{stats['change']:+,.2f}u`", inline=True)
         embed.add_field(name="ROI", value=f"`{stats['roi']:+.1f}%`", inline=True)
@@ -2754,12 +2857,12 @@ class ServerPnLView(ui.View):
     async def build(self) -> tuple[discord.Embed, discord.File]:
         points, stats = build_pnl_window(self.events, self.range_key, self.tz)
         png = await asyncio.get_event_loop().run_in_executor(
-            None, render_pnl_chart, points, stats, self.range_key
+            None, render_pnl_chart, points, stats, self.range_key, self.chart_title
         )
 
-        
+        # Discord caches attachments by name, so each render needs a fresh one.
         self._render += 1
-        filename = f"serverpnl_{self.range_key.lower()}_{self._render}.png"
+        filename = f"{self.file_prefix}_{self.range_key.lower()}_{self._render}.png"
 
         embed = self._build_embed(stats)
         embed.set_image(url=f"attachment://{filename}")
@@ -2786,7 +2889,7 @@ class ServerPnLView(ui.View):
                 pass
 
     async def on_error(self, interaction: discord.Interaction, error: Exception, item: ui.Item):
-        log.error("Server P/L view error in %s: %s", item, error)
+        log.error("P/L view error in %s: %s", item, error)
         traceback.print_exception(type(error), error, error.__traceback__)
 
 
@@ -2802,7 +2905,41 @@ async def serverpnl(interaction: discord.Interaction):
             "📉 No settled bets in this server yet — nothing to graph.", ephemeral=True
         )
 
-    view = ServerPnLView(interaction.guild, events, tz)
+    view = PnLView(
+        title=f"📈 {interaction.guild.name} — Server P/L",
+        chart_title="Cumulative Server P/L",
+        file_prefix="serverpnl",
+        events=events,
+        tz=tz,
+    )
+    embed, file = await view.build()
+    view.message = await interaction.followup.send(embed=embed, file=file, view=view)
+
+
+@bot.tree.command(name="personalpnl", description="Graph a bettor's cumulative Profit/Loss over time")
+@app_commands.describe(user="The bettor to graph (defaults to you)")
+async def personalpnl(interaction: discord.Interaction, user: discord.Member = None):
+    await interaction.response.defer()
+
+    target = user or interaction.user
+    tz = get_guild_tz(interaction.guild.id)
+    events = collect_settled_bets(get_data(), interaction.guild.id, tz, user_id=target.id)
+
+    if not events:
+        who = "You have" if target.id == interaction.user.id else f"**{target.display_name}** has"
+        return await interaction.followup.send(
+            f"📉 {who} no settled bets in this server yet — nothing to graph.", ephemeral=True
+        )
+
+    name = chart_safe_name(target.display_name)
+    view = PnLView(
+        title=f"📈 {target.display_name} — P/L",
+        chart_title=f"{name}'s Cumulative P/L",
+        file_prefix="personalpnl",
+        events=events,
+        tz=tz,
+        thumbnail=target.display_avatar.url,
+    )
     embed, file = await view.build()
     view.message = await interaction.followup.send(embed=embed, file=file, view=view)
 
@@ -2957,8 +3094,10 @@ async def help(interaction: discord.Interaction):
         "View total server record, win %, ROI %, units wagered, and the server leader.\n\n"
         "📈 **/serverpnl**\n"
         "Graph the server's cumulative P/L over time. Switch ranges with the 1D/7D/1M/6M/1Y/ALL buttons.\n\n"
+        "📉 **/personalpnl (@user)**\n"
+        "Same graph for one bettor. Defaults to you; tag someone to see theirs.\n\n"
         "📣 **/tail @user**\n"
-        "Get a private DM whenever that user posts a bet. Run again on the same user to untail."
+        "Get a private DM whenever that user posts a bet *and* when it settles. Run again on the same user to untail."
     )
 
    
@@ -3028,7 +3167,7 @@ async def pendingall(interaction: discord.Interaction):
     view.message = msg
 
 
-@bot.tree.command(name="tail", description="Get mentioned whenever a user posts a new bet")
+@bot.tree.command(name="tail", description="Get DMed when a user posts a bet and when it settles")
 @app_commands.describe(user="The bettor you want to follow (run again to untail)")
 async def tail(interaction: discord.Interaction, user: discord.Member):
     if user.id == interaction.user.id:
@@ -3054,7 +3193,7 @@ async def tail(interaction: discord.Interaction, user: discord.Member):
         tailers.append(tailer_id)
         save_data(data)
         await interaction.response.send_message(
-            f"🔔 You are now tailing **{user.display_name}**! You'll receive a DM every time they post a bet.", ephemeral=True
+            f"🔔 You are now tailing **{user.display_name}**! You'll get a DM when they post a bet and when it settles.", ephemeral=True
         )
 
 

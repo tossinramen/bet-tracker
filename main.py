@@ -40,9 +40,14 @@ token: str = os.getenv("DISCORD_TOKEN", "")
 POLY_CHANNEL_ID: int = int(os.getenv("CHANNEL_ID", "0"))
 POLL_INTERVAL: float = 2.0 
 
+# Non-privileged intents only. The bot is driven entirely by slash commands and
+# reaction events, and it never reads message content:
+#   - the only messages it inspects are its own bet slips, fetched over REST
+#   - reaction events carry `payload.member` on their own
+#   - member lookups go through fetch_member (REST), and the member cache is off
+# Do not re-enable members/message_content without also re-requesting them in the
+# Developer Portal, or the gateway will reject the connection with code 4014.
 intents = discord.Intents.default()
-intents.message_content = True
-intents.members = True
 intents.reactions = True
 
 

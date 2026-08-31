@@ -227,6 +227,65 @@ def get_guild_tz(guild_id: int | str) -> ZoneInfo:
         return ZoneInfo("America/New_York")
 
 
+# ---------------------------- Private bettor ----------------------------
+# One bettor's activity is hidden from the server. Only the exempt user, or a
+# holder of the viewer role in the one guild that grants it, may see their bets
+# or tail them.
+PRIVATE_BETTOR_ID = 224917767474642946
+PRIVATE_ROLE_GUILD_ID = 1432450864974532892
+PRIVATE_VIEWER_ROLE_ID = 1533407444062175352
+PRIVATE_VIEWER_EXEMPT_ID = 213114196060143618
+
+PRIVATE_DENIED = "🔒 That bettor's activity is private."
+
+
+def is_private_bettor(user_id: int | str) -> bool:
+    return str(user_id) == str(PRIVATE_BETTOR_ID)
+
+
+def can_view_private(user) -> bool:
+    """Whether `user` may see the private bettor's bets.
+
+    Always true for the bettor themselves and the named exempt user; otherwise
+    it takes the viewer role, held in the one guild that grants it.
+    """
+    try:
+        uid = int(user.id)
+    except (TypeError, ValueError, AttributeError):
+        return False
+    if uid in (PRIVATE_BETTOR_ID, PRIVATE_VIEWER_EXEMPT_ID):
+        return True
+
+    guild = getattr(user, "guild", None)
+    if guild is None or guild.id != PRIVATE_ROLE_GUILD_ID:
+        return False
+    return any(r.id == PRIVATE_VIEWER_ROLE_ID for r in getattr(user, "roles", []))
+
+
+async def may_tail_private(guild: discord.Guild | None, user_id: int | str) -> bool:
+    """Same rule as can_view_private, for an id with no Member object to hand.
+
+    Used when fanning out tail DMs, so someone who tailed before the rule (or
+    who has since lost the role) stops receiving them.
+    """
+    try:
+        uid = int(user_id)
+    except (TypeError, ValueError):
+        return False
+    if uid in (PRIVATE_BETTOR_ID, PRIVATE_VIEWER_EXEMPT_ID):
+        return True
+    if guild is None or guild.id != PRIVATE_ROLE_GUILD_ID:
+        return False
+
+    member = guild.get_member(uid)
+    if member is None:
+        try:
+            member = await guild.fetch_member(uid)
+        except (discord.HTTPException, discord.NotFound):
+            return False
+    return any(r.id == PRIVATE_VIEWER_ROLE_ID for r in member.roles)
+
+
 SETTLE_EMOJI = {
     "Win": "✅",
     "Loss": "❌",
@@ -2093,7 +2152,8 @@ async def bet(interaction: discord.Interaction, sport: Choice[str], pick: str, u
                 f"❌ Wager odds outside bounds for server config (`{server_settings['min_odds']}` - `{server_settings['max_odds']}`)", ephemeral=True
             )
 
-    await interaction.response.defer()
+    private = is_private_bettor(interaction.user.id)
+    await interaction.response.defer(ephemeral=private)
     user_id, guild_id = str(interaction.user.id), str(interaction.guild.id)
     user_key = f"{guild_id}_{user_id}"
     bet_id = str(uuid.uuid4())[:8]
@@ -2122,10 +2182,10 @@ async def bet(interaction: discord.Interaction, sport: Choice[str], pick: str, u
     local_time = interaction.created_at.astimezone(get_guild_tz(interaction.guild.id))
     embed.set_footer(text=f"ID: {bet_id} • {local_time.strftime('%I:%M %p')}")
 
-    await interaction.followup.send(embed=embed)
+    await interaction.followup.send(embed=embed, ephemeral=private)
 
-
-    if ping is not None:
+    # A public ping or Telegram post would give away a bet nobody was meant to see.
+    if ping is not None and not private:
         try:
             await interaction.channel.send(
                 ping.mention,
@@ -2137,7 +2197,7 @@ async def bet(interaction: discord.Interaction, sport: Choice[str], pick: str, u
         except Exception as exc:
             log.error("Failed to send ping message: %s", exc)
 
-    if interaction.guild_id == TARGET_GUILD_ID:
+    if interaction.guild_id == TARGET_GUILD_ID and not private:
         tg_msg = (
             f"📣 <b>New Bet Placed!</b>\n\n"
             f"👤 <b>Bettor:</b> {interaction.user.display_name}\n"
@@ -2155,6 +2215,8 @@ async def bet(interaction: discord.Interaction, sport: Choice[str], pick: str, u
     tailers = data.get("__tails__", {}).get(user_key, [])
     dm_refs: list[list[int]] = []
     for tailer_id in tailers:
+        if private and not await may_tail_private(interaction.guild, tailer_id):
+            continue
         try:
             tailer = await bot.fetch_user(int(tailer_id))
             dm_embed = discord.Embed(
@@ -2302,6 +2364,10 @@ async def history(interaction: discord.Interaction, user: discord.Member = None,
     await interaction.response.defer()
 
     target_user = user or interaction.user
+
+    if is_private_bettor(target_user.id) and not can_view_private(interaction.user):
+        return await interaction.followup.send(PRIVATE_DENIED, ephemeral=True)
+
     data = get_data()
     user_key = f"{interaction.guild.id}_{target_user.id}"
     user_bets = data.get(user_key, [])
@@ -2955,6 +3021,10 @@ async def personalpnl(interaction: discord.Interaction, user: discord.Member = N
     await interaction.response.defer()
 
     target = user or interaction.user
+
+    if is_private_bettor(target.id) and not can_view_private(interaction.user):
+        return await interaction.followup.send(PRIVATE_DENIED, ephemeral=True)
+
     tz = get_guild_tz(interaction.guild.id)
     events = collect_settled_bets(get_data(), interaction.guild.id, tz, user_id=target.id)
 
@@ -2981,6 +3051,10 @@ async def personalpnl(interaction: discord.Interaction, user: discord.Member = N
 async def profile(interaction: discord.Interaction, user: discord.Member = None):
     await interaction.response.defer() 
     target_user = user or interaction.user
+
+    if is_private_bettor(target_user.id) and not can_view_private(interaction.user):
+        return await interaction.followup.send(PRIVATE_DENIED, ephemeral=True)
+
     data = get_data()
     user_key = f"{interaction.guild.id}_{target_user.id}"
     user_bets = data.get(user_key, [])
@@ -3154,6 +3228,10 @@ async def help(interaction: discord.Interaction):
 async def pending(interaction: discord.Interaction, user: discord.Member = None):
     await interaction.response.defer()
     target = user or interaction.user
+
+    if is_private_bettor(target.id) and not can_view_private(interaction.user):
+        return await interaction.followup.send(PRIVATE_DENIED, ephemeral=True)
+
     data = get_data()
     user_key = f"{interaction.guild.id}_{target.id}"
 
@@ -3178,9 +3256,13 @@ async def pendingall(interaction: discord.Interaction):
     data = get_data()
     guild_prefix = f"{interaction.guild.id}_"
 
+    hide_private = not can_view_private(interaction.user)
+
     pending_bets = []
     for key, bets in data.items():
         if not key.startswith(guild_prefix):
+            continue
+        if hide_private and is_private_bettor(key[len(guild_prefix):]):
             continue
         for b in bets:
             if b.get('status') == 'Pending':
@@ -3207,6 +3289,8 @@ async def tail(interaction: discord.Interaction, user: discord.Member):
         return await interaction.response.send_message("❌ You can't tail yourself.", ephemeral=True)
     if user.bot:
         return await interaction.response.send_message("❌ You can't tail a bot.", ephemeral=True)
+    if is_private_bettor(user.id) and not can_view_private(interaction.user):
+        return await interaction.response.send_message(PRIVATE_DENIED, ephemeral=True)
 
     data = get_data()
     tails = data.setdefault("__tails__", {})

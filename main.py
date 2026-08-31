@@ -227,52 +227,80 @@ def get_guild_tz(guild_id: int | str) -> ZoneInfo:
         return ZoneInfo("America/New_York")
 
 
-SETTLE_LOOKS = {
-    "Win": ("✅", discord.Color.green()),
-    "Loss": ("❌", discord.Color.red()),
-    "Void": ("⏹️", discord.Color.light_grey()),
-    "Cashed Out": ("💰", discord.Color.blue()),
+SETTLE_EMOJI = {
+    "Win": "✅",
+    "Loss": "❌",
+    "Void": "⏹️",
+    "Cashed Out": "💰",
 }
 
+# Cap on remembered tail DMs. Entries are dropped when a bet is deleted, but a
+# wiped history can orphan some, so the oldest fall off rather than grow forever.
+TAIL_DM_MEMORY = 1000
 
-def tailers_of(data: dict, user_key: str) -> list[str]:
-    """Snapshot of who is tailing this bettor, safe to hand to a background task."""
-    return list(data.get("__tails__", {}).get(user_key, []))
+
+def remember_tail_dms(bet_id: str, refs: list[list[int]]) -> None:
+    """Record the DM slips sent to tailers so the result can be marked on them later."""
+    if not refs:
+        return
+    data = get_data()
+    store = data.setdefault("__tail_dms__", {})
+    store[bet_id] = {"refs": refs}
+    while len(store) > TAIL_DM_MEMORY:
+        store.pop(next(iter(store)))
+    save_data(data)
 
 
-async def notify_tailers_settled(guild: discord.Guild, bet: dict, tailers: list[str]) -> None:
-    """DM everyone tailing a bettor with how their bet finished."""
-    if not tailers:
+def forget_tail_dms(data: dict, bet_id: str) -> None:
+    """Drop remembered DM slips for a bet that no longer exists. Caller saves."""
+    data.get("__tail_dms__", {}).pop(bet_id, None)
+
+
+async def mirror_settle_reaction(bet_id: str, status: str | None) -> None:
+    """Mark the DM slips tailers received with how the bet was graded.
+
+    Quieter than a second DM: the tailer just sees the slip they already have
+    pick up a ✅/❌/⏹️/💰. Pass status=None to clear it when a bet reverts to
+    Pending.
+    """
+    entry = get_data().get("__tail_dms__", {}).get(bet_id)
+    if not entry:
         return
 
-    status = bet.get("status", "Settled")
-    emoji, color = SETTLE_LOOKS.get(status, ("📊", discord.Color.greyple()))
-    profit = float(bet.get("profit", 0.0) or 0.0)
-    bettor = bet.get("user_name", "Someone")
-    sport = bet.get("sport", "")
+    previous = entry.get("emoji")
+    emoji = SETTLE_EMOJI.get(status) if status else None
+    if emoji == previous:
+        return
 
-    try:
-        display_odds = format_odds(float(bet.get("original_odds", bet.get("odds", 1.0))))
-    except (TypeError, ValueError):
-        display_odds = str(bet.get("odds", "?"))
-
-    embed = discord.Embed(
-        color=color,
-        description=f"**{bet.get('pick', 'Unknown')}** • `{bet.get('units', '?')}u` • `{display_odds}`",
-    )
-    embed.set_author(name=f"{emoji} {bettor}'s {sport} bet settled: {status}".replace("  ", " "))
-    embed.add_field(name="Result", value=f"**{profit:+.2f}u**", inline=True)
-    embed.set_footer(text=f"ID: {bet.get('bet_id', '?')} • {guild.name}")
-
-    for tailer_id in tailers:
+    for ref in entry.get("refs", []):
         try:
-            tailer = await bot.fetch_user(int(tailer_id))
-            await tailer.send(
-                content=f"{emoji} **{bettor}**'s bet settled as **{status}** ({profit:+.2f}u).",
-                embed=embed,
-            )
-        except Exception:
-            pass
+            channel_id, message_id = int(ref[0]), int(ref[1])
+        except (TypeError, ValueError, IndexError):
+            continue
+
+        dm = bot.get_partial_messageable(channel_id, type=discord.ChannelType.private)
+        message = dm.get_partial_message(message_id)
+
+        # A bot can only pull its own reaction off a DM, which is all we ever add.
+        if previous:
+            try:
+                await message.remove_reaction(previous, bot.user)
+            except Exception:
+                pass
+        if emoji:
+            try:
+                await message.add_reaction(emoji)
+            except Exception:
+                pass
+
+    data = get_data()
+    stored = data.get("__tail_dms__", {}).get(bet_id)
+    if stored is not None:
+        if emoji:
+            stored["emoji"] = emoji
+        else:
+            stored.pop("emoji", None)
+        save_data(data)
 
 
 def stamp_settled(bet: dict, guild_id: int | str) -> None:
@@ -1420,20 +1448,18 @@ class CashoutModal(ui.Modal, title="Cash Out Bet"):
             return await interaction.response.send_message("❌ Provide either a payout amount or odds.", ephemeral=True)
 
         data = get_data()
-        settled_row = None
+        settled = False
         for b in data.get(user_key, []):
             if b['bet_id'] == bet['bet_id']:
                 b['status'] = "Cashed Out"
                 b['profit'] = actual_profit
                 stamp_settled(b, interaction.guild.id)
-                settled_row = dict(b)
+                settled = True
                 break
         save_data(data)
 
-        if settled_row:
-            asyncio.create_task(notify_tailers_settled(
-                interaction.guild, settled_row, tailers_of(data, user_key)
-            ))
+        if settled:
+            asyncio.create_task(mirror_settle_reaction(bet['bet_id'], "Cashed Out"))
 
         bet_id = bet['bet_id']
         self.pending_view.pending_bets.pop(self.pending_view.current_index)
@@ -1522,20 +1548,18 @@ class PendingBetView(ui.View):
             )
 
         data = get_data()
-        settled_row = None
+        settled = False
         for b in data.get(user_key, []):
             if b['bet_id'] == bet['bet_id']:
                 b['status'] = status
                 b['profit'] = profit
                 stamp_settled(b, interaction.guild.id)
-                settled_row = dict(b)
+                settled = True
                 break
         save_data(data)
 
-        if settled_row:
-            asyncio.create_task(notify_tailers_settled(
-                interaction.guild, settled_row, tailers_of(data, user_key)
-            ))
+        if settled:
+            asyncio.create_task(mirror_settle_reaction(bet['bet_id'], status))
 
         bet_id = bet['bet_id']
         self.pending_bets.pop(self.current_index)
@@ -2129,6 +2153,7 @@ async def bet(interaction: discord.Interaction, sport: Choice[str], pick: str, u
     
 
     tailers = data.get("__tails__", {}).get(user_key, [])
+    dm_refs: list[list[int]] = []
     for tailer_id in tailers:
         try:
             tailer = await bot.fetch_user(int(tailer_id))
@@ -2141,12 +2166,15 @@ async def bet(interaction: discord.Interaction, sport: Choice[str], pick: str, u
                 icon_url=interaction.user.display_avatar.url
             )
             dm_embed.set_footer(text=f"ID: {bet_id}")
-            await tailer.send(
+            sent = await tailer.send(
                 content=f"📣 **{interaction.user.display_name}** just posted a **{sport.value}** bet!",
                 embed=dm_embed
             )
+            dm_refs.append([sent.channel.id, sent.id])
         except Exception:
             pass
+
+    remember_tail_dms(bet_id, dm_refs)
 
 
 @bot.event
@@ -2191,6 +2219,7 @@ async def on_raw_reaction_add(payload):
                 return
 
             if emoji == "💩":
+                forget_tail_dms(data, bet_id)
                 data[target_user_key] = [b for b in data[target_user_key] if b["bet_id"] != bet_id]
                 if not data[target_user_key]:
                     del data[target_user_key]
@@ -2208,9 +2237,7 @@ async def on_raw_reaction_add(payload):
             stamp_settled(found_bet, payload.guild_id)
             save_data(data)
 
-            asyncio.create_task(notify_tailers_settled(
-                channel.guild, dict(found_bet), tailers_of(data, target_user_key)
-            ))
+            asyncio.create_task(mirror_settle_reaction(bet_id, found_bet["status"]))
             await channel.send(f"📊 Bet `{bet_id}` settled as **{found_bet['status']}** by {payload.member.display_name}!", delete_after=5)
 
 
@@ -2235,6 +2262,7 @@ async def on_raw_reaction_remove(payload):
                         b["profit"] = 0.0
                         b.pop("settled_at", None)
                         save_data(data)
+                        asyncio.create_task(mirror_settle_reaction(bet_id, None))
                         await channel.send(f"🔄 Bet `{bet_id}` set back to **Pending**.", delete_after=5)
                         break
 
@@ -2326,6 +2354,7 @@ async def removebet(interaction: discord.Interaction, bet_id: str):
     if not (str(interaction.user.id) == bet_owner_id or is_admin or is_staff):
         return await interaction.response.send_message("❌ No permission.", ephemeral=True)
 
+    forget_tail_dms(data, bet_id)
     data[target_user_key] = [b for b in data[target_user_key] if b['bet_id'] != bet_id]
     if not data[target_user_key]:
         del data[target_user_key]
@@ -2377,6 +2406,7 @@ async def editbet(interaction: discord.Interaction, bet_id: str, sport: Choice[s
 
     owner_name = owner_member.display_name if owner_member else old_bet_data.get("user_name", "Unknown")
 
+    forget_tail_dms(data, bet_id)
     data[target_user_key] = [b for b in data[target_user_key] if b.get('bet_id') != bet_id]
 
     new_bet_id = str(uuid.uuid4())[:8]
@@ -2473,9 +2503,7 @@ async def cashout(interaction: discord.Interaction, bet_id: str, payout_amount: 
     stamp_settled(bet_to_pull, interaction.guild.id)
     save_data(data)
 
-    asyncio.create_task(notify_tailers_settled(
-        interaction.guild, dict(bet_to_pull), tailers_of(data, user_key)
-    ))
+    asyncio.create_task(mirror_settle_reaction(bet_id, "Cashed Out"))
 
     color = discord.Color.blue() if actual_profit >= 0 else discord.Color.orange()
     embed = discord.Embed(title="💰 BET CASHED OUT", color=color)
@@ -3102,7 +3130,7 @@ async def help(interaction: discord.Interaction):
         "📉 **/personalpnl (@user)**\n"
         "Same graph for one bettor. Defaults to you; tag someone to see theirs.\n\n"
         "📣 **/tail @user**\n"
-        "Get a private DM whenever that user posts a bet *and* when it settles. Run again on the same user to untail."
+        "Get a private DM whenever that user posts a bet. The DM gets reacted with the result once it settles. Run again on the same user to untail."
     )
 
    
@@ -3172,7 +3200,7 @@ async def pendingall(interaction: discord.Interaction):
     view.message = msg
 
 
-@bot.tree.command(name="tail", description="Get DMed when a user posts a bet and when it settles")
+@bot.tree.command(name="tail", description="Get DMed when a user posts a bet, marked with the result")
 @app_commands.describe(user="The bettor you want to follow (run again to untail)")
 async def tail(interaction: discord.Interaction, user: discord.Member):
     if user.id == interaction.user.id:
@@ -3198,7 +3226,7 @@ async def tail(interaction: discord.Interaction, user: discord.Member):
         tailers.append(tailer_id)
         save_data(data)
         await interaction.response.send_message(
-            f"🔔 You are now tailing **{user.display_name}**! You'll get a DM when they post a bet and when it settles.", ephemeral=True
+            f"🔔 You are now tailing **{user.display_name}**! You'll get a DM when they post a bet, and it'll be marked with the result once it settles.", ephemeral=True
         )
 
 

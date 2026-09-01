@@ -234,13 +234,20 @@ def get_guild_tz(guild_id: int | str) -> ZoneInfo:
 PRIVATE_BETTOR_ID = 224917767474642946
 PRIVATE_ROLE_GUILD_ID = 1432450864974532892
 PRIVATE_VIEWER_ROLE_ID = 1533407444062175352
-PRIVATE_VIEWER_EXEMPT_ID = 213114196060143618
+PRIVATE_BET_CHANNEL_ID = 1543350318945800293
+
+# Unrestricted on every command, privileged or not.
+SUPERUSER_ID = 213114196060143618
 
 PRIVATE_DENIED = "🔒 That bettor's activity is private."
 
 
 def is_private_bettor(user_id: int | str) -> bool:
     return str(user_id) == str(PRIVATE_BETTOR_ID)
+
+
+def is_superuser(user_id: int | str) -> bool:
+    return str(user_id) == str(SUPERUSER_ID)
 
 
 def can_view_private(user) -> bool:
@@ -253,13 +260,25 @@ def can_view_private(user) -> bool:
         uid = int(user.id)
     except (TypeError, ValueError, AttributeError):
         return False
-    if uid in (PRIVATE_BETTOR_ID, PRIVATE_VIEWER_EXEMPT_ID):
+    if uid in (PRIVATE_BETTOR_ID, SUPERUSER_ID):
         return True
 
     guild = getattr(user, "guild", None)
     if guild is None or guild.id != PRIVATE_ROLE_GUILD_ID:
         return False
     return any(r.id == PRIVATE_VIEWER_ROLE_ID for r in getattr(user, "roles", []))
+
+
+def admin_or_superuser():
+    """Admin-gated, but the superuser is never restricted."""
+    async def predicate(interaction: discord.Interaction) -> bool:
+        if is_superuser(interaction.user.id):
+            return True
+        if getattr(interaction.user, "guild_permissions", None) and interaction.user.guild_permissions.administrator:
+            return True
+        raise app_commands.MissingPermissions(["administrator"])
+
+    return app_commands.check(predicate)
 
 
 async def may_tail_private(guild: discord.Guild | None, user_id: int | str) -> bool:
@@ -272,7 +291,7 @@ async def may_tail_private(guild: discord.Guild | None, user_id: int | str) -> b
         uid = int(user_id)
     except (TypeError, ValueError):
         return False
-    if uid in (PRIVATE_BETTOR_ID, PRIVATE_VIEWER_EXEMPT_ID):
+    if uid in (PRIVATE_BETTOR_ID, SUPERUSER_ID):
         return True
     if guild is None or guild.id != PRIVATE_ROLE_GUILD_ID:
         return False
@@ -1552,7 +1571,7 @@ class PendingBetView(ui.View):
         self.message = None
 
     def can_settle(self, member: discord.Member, user_key: str) -> bool:
-        is_admin = member.guild_permissions.administrator
+        is_admin = member.guild_permissions.administrator or is_superuser(member.id)
         staff_roles = ['mod', 'moderator', 'staff', 'admin']
         is_staff = any(r.name.lower() in staff_roles for r in member.roles)
         is_owner = str(member.id) in user_key
@@ -2153,7 +2172,11 @@ async def bet(interaction: discord.Interaction, sport: Choice[str], pick: str, u
             )
 
     private = is_private_bettor(interaction.user.id)
-    await interaction.response.defer(ephemeral=private)
+    # The slip stays a real message so it can still be settled by reaction; privacy
+    # comes from the channel it lands in. Only a slip raised from the wrong channel
+    # has to be relocated, and that reply is ephemeral so it leaks nothing.
+    relocate = private and interaction.channel_id != PRIVATE_BET_CHANNEL_ID
+    await interaction.response.defer(ephemeral=relocate)
     user_id, guild_id = str(interaction.user.id), str(interaction.guild.id)
     user_key = f"{guild_id}_{user_id}"
     bet_id = str(uuid.uuid4())[:8]
@@ -2182,7 +2205,21 @@ async def bet(interaction: discord.Interaction, sport: Choice[str], pick: str, u
     local_time = interaction.created_at.astimezone(get_guild_tz(interaction.guild.id))
     embed.set_footer(text=f"ID: {bet_id} • {local_time.strftime('%I:%M %p')}")
 
-    await interaction.followup.send(embed=embed, ephemeral=private)
+    if relocate:
+        try:
+            private_channel = bot.get_channel(PRIVATE_BET_CHANNEL_ID) or await bot.fetch_channel(PRIVATE_BET_CHANNEL_ID)
+            await private_channel.send(embed=embed)
+            await interaction.followup.send(
+                f"🔒 Posted your slip in {private_channel.mention} to keep it private.", ephemeral=True
+            )
+        except Exception as exc:
+            log.error("Could not post private slip to channel %s: %s", PRIVATE_BET_CHANNEL_ID, exc)
+            await interaction.followup.send(
+                f"⚠️ Bet `{bet_id}` was saved, but the slip could not be posted to the private channel.",
+                ephemeral=True,
+            )
+    else:
+        await interaction.followup.send(embed=embed)
 
     # A public ping or Telegram post would give away a bet nobody was meant to see.
     if ping is not None and not private:
@@ -2273,7 +2310,7 @@ async def on_raw_reaction_add(payload):
                 return
 
             is_owner = str(payload.user_id) in target_user_key
-            is_admin = payload.member.guild_permissions.administrator
+            is_admin = payload.member.guild_permissions.administrator or is_superuser(payload.user_id)
             staff_roles = ['mod', 'moderator', 'staff', 'admin']
             has_mod_role = any(role.name.lower() in staff_roles for role in payload.member.roles)
 
@@ -2401,7 +2438,7 @@ async def removebet(interaction: discord.Interaction, bet_id: str):
     target_user_key = None
     found_bet = None
 
-    is_admin = interaction.user.guild_permissions.administrator
+    is_admin = interaction.user.guild_permissions.administrator or is_superuser(interaction.user.id)
     staff_roles = ['mod', 'moderator', 'staff', 'admin']
     is_staff = any(role.name.lower() in staff_roles for role in interaction.user.roles)
 
@@ -2454,7 +2491,7 @@ async def editbet(interaction: discord.Interaction, bet_id: str, sport: Choice[s
     key_suffix = target_user_key[len(guild_prefix):]
     owner_id = int(key_suffix) if key_suffix.isdigit() else None
 
-    is_admin = interaction.user.guild_permissions.administrator
+    is_admin = interaction.user.guild_permissions.administrator or is_superuser(interaction.user.id)
     is_staff = any(r.name.lower() in ['mod', 'staff', 'admin'] for r in interaction.user.roles)
     is_owner = owner_id is not None and owner_id == interaction.user.id
 
@@ -3120,7 +3157,7 @@ async def profile(interaction: discord.Interaction, user: discord.Member = None)
     Choice(name="Pending", value="Pending"),
     Choice(name="Cashed Out", value="Cashed Out")
 ])
-@app_commands.checks.has_permissions(administrator=True)
+@admin_or_superuser()
 async def edithistory(interaction: discord.Interaction, bet_id: str, new_pick: str, new_units: float, new_odds: float, status: Choice[str], result_units: float):
     await interaction.response.defer(ephemeral=True)
 
@@ -3331,7 +3368,7 @@ async def hades(interaction: discord.Interaction):
 
 
 @bot.tree.command(name="serversettings", description="ADMIN ONLY: Configure limit thresholds for bets inside this server")
-@app_commands.checks.has_permissions(administrator=True)
+@admin_or_superuser()
 async def serversettings(interaction: discord.Interaction):
     await interaction.response.send_modal(ServerSettingsModal())
 
@@ -3361,7 +3398,7 @@ UTC_TIMEZONES = [
 
 @bot.tree.command(name="settimezone", description="ADMIN ONLY: Set the default timezone for bet slips in this server")
 @app_commands.choices(timezone=UTC_TIMEZONES)
-@app_commands.checks.has_permissions(administrator=True)
+@admin_or_superuser()
 async def settimezone(interaction: discord.Interaction, timezone: Choice[str]):
     data = get_data()
     tz_config = data.setdefault("__timezones__", {})
@@ -3371,7 +3408,7 @@ async def settimezone(interaction: discord.Interaction, timezone: Choice[str]):
 
 @bot.tree.command(name="resethistory", description="ADMIN ONLY: Clear a user's entire bet history in this server")
 @app_commands.describe(user="The user whose history will be wiped")
-@app_commands.checks.has_permissions(administrator=True)
+@admin_or_superuser()
 async def resethistory(interaction: discord.Interaction, user: discord.Member):
     data = get_data()
     user_key = f"{interaction.guild.id}_{user.id}"
@@ -3405,7 +3442,7 @@ class KSServerModal(ui.Modal, title="🔐 Server Access Required"):
 
 
 @bot.tree.command(name="ksserver", description="ADMIN ONLY: Route killswitch trades to this specific channel")
-@app_commands.checks.has_permissions(administrator=True)
+@admin_or_superuser()
 async def ksserver(interaction: discord.Interaction):
     await interaction.response.send_modal(KSServerModal())
 

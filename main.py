@@ -328,6 +328,20 @@ SETTLE_EMOJI = {
 TAIL_DM_MEMORY = 1000
 
 
+def tail_entry_id(entry) -> str:
+    """A tail entry is either a bare user id (every sport) or {"id", "sports"}."""
+    if isinstance(entry, dict):
+        return str(entry.get("id", ""))
+    return str(entry)
+
+
+def tail_entry_sports(entry) -> list[str]:
+    """Sports this tailer asked for. An empty list means every sport."""
+    if isinstance(entry, dict):
+        return [str(sport) for sport in entry.get("sports", []) if sport]
+    return []
+
+
 def remember_tail_dms(bet_id: str, refs: list[list[int]]) -> None:
     """Record the DM slips sent to tailers so the result can be marked on them later."""
     if not refs:
@@ -2280,7 +2294,11 @@ async def bet(interaction: discord.Interaction, sport: Choice[str], pick: str, u
 
     tailers = data.get("__tails__", {}).get(user_key, [])
     dm_refs: list[list[int]] = []
-    for tailer_id in tailers:
+    for entry in tailers:
+        tailer_id = tail_entry_id(entry)
+        wanted_sports = tail_entry_sports(entry)
+        if wanted_sports and sport.value not in wanted_sports:
+            continue
         if private and not await may_tail_private(interaction.guild, tailer_id):
             continue
         try:
@@ -3349,8 +3367,12 @@ async def pendingall(interaction: discord.Interaction):
 
 
 @bot.tree.command(name="tail", description="Get DMed when a user posts a bet, marked with the result")
-@app_commands.describe(user="The bettor you want to follow (run again to untail)")
-async def tail(interaction: discord.Interaction, user: discord.Member):
+@app_commands.describe(
+    user="The bettor you want to follow (run again to untail)",
+    sport="Optional: only get DMs for this sport (run again with it to drop it)"
+)
+@app_commands.choices(sport=[Choice(name=s, value=s) for s in SPORTS_LIST])
+async def tail(interaction: discord.Interaction, user: discord.Member, sport: Choice[str] = None):
     if user.id == interaction.user.id:
         return await interaction.response.send_message("❌ You can't tail yourself.", ephemeral=True)
     if user.bot:
@@ -3364,20 +3386,53 @@ async def tail(interaction: discord.Interaction, user: discord.Member):
     tailer_id = str(interaction.user.id)
     tailers = tails.setdefault(tail_key, [])
 
-    if tailer_id in tailers:
-        tailers.remove(tailer_id)
-        if not tailers:
-            del tails[tail_key]
-        save_data(data)
-        await interaction.response.send_message(
-            f"🔕 You are no longer tailing **{user.display_name}**.", ephemeral=True
-        )
+    index = next((i for i, e in enumerate(tailers) if tail_entry_id(e) == tailer_id), None)
+    current_sports = tail_entry_sports(tailers[index]) if index is not None else []
+
+    if sport is None:
+        if index is not None:
+            tailers.pop(index)
+            message = f"🔕 You are no longer tailing **{user.display_name}**."
+        else:
+            tailers.append(tailer_id)
+            message = (
+                f"🔔 You are now tailing **{user.display_name}**! You'll get a DM when they post a bet, "
+                "and it'll be marked with the result once it settles."
+            )
     else:
-        tailers.append(tailer_id)
-        save_data(data)
-        await interaction.response.send_message(
-            f"🔔 You are now tailing **{user.display_name}**! You'll get a DM when they post a bet, and it'll be marked with the result once it settles.", ephemeral=True
-        )
+        picked = sport.value
+        if index is None:
+            tailers.append({"id": tailer_id, "sports": [picked]})
+            message = (
+                f"🔔 You are now tailing **{user.display_name}**'s **{picked}** bets only! "
+                "You'll get a DM for those, and it'll be marked with the result once it settles."
+            )
+        elif not current_sports:
+            tailers[index] = {"id": tailer_id, "sports": [picked]}
+            message = f"🔔 You'll now only get **{user.display_name}**'s **{picked}** bets."
+        elif picked in current_sports:
+            current_sports.remove(picked)
+            if current_sports:
+                tailers[index] = {"id": tailer_id, "sports": current_sports}
+                message = (
+                    f"🔕 Dropped **{picked}**. You're still tailing **{user.display_name}**'s "
+                    f"**{', '.join(current_sports)}** bets."
+                )
+            else:
+                tailers.pop(index)
+                message = f"🔕 You are no longer tailing **{user.display_name}**."
+        else:
+            current_sports.append(picked)
+            tailers[index] = {"id": tailer_id, "sports": current_sports}
+            message = (
+                f"🔔 Added **{picked}**. You're tailing **{user.display_name}**'s "
+                f"**{', '.join(current_sports)}** bets."
+            )
+
+    if not tailers:
+        del tails[tail_key]
+    save_data(data)
+    await interaction.response.send_message(message, ephemeral=True)
 
 
 @bot.tree.command(name="killswitch", description="⚙️ Advanced settings")

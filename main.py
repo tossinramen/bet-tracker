@@ -167,7 +167,7 @@ PEDRO_WALLET: str = os.getenv("PEDRO_WALLET", "0xB19a070c65A28f2C7C6E6C819493049
 PEDRO_PASSCODE: str = os.getenv("PEDRO_PASSCODE", "pedro")
 PEDRO_GUILD_ID: int = int(os.getenv("PEDRO_GUILD_ID", "1537931448734973962"))
 PEDRO_CHANNEL_ID: int = int(os.getenv("PEDRO_CHANNEL_ID", "1547252135446708254"))
-# Pedro alerts are published to the registered channel only — no DM subscribers.
+# Pedro alerts go to the channel registered via /pedro and to /pedropoly DM subscribers.
 pedro_subscribers: set[int] = set()
 if PEDRO_WALLET:
     WALLET_NAMES.setdefault(PEDRO_WALLET.lower(), "pedro")
@@ -2059,6 +2059,8 @@ class MyBot(commands.Bot):
                 godmode_subscribers.add(int(uid))
             for uid in data.get("__hades__", []):
                 hades_subscribers.add(int(uid))
+            for uid in data.get("__pedropoly__", []):
+                pedro_subscribers.add(int(uid))
             
             self.tree.on_error = self.on_app_command_error 
             
@@ -3557,6 +3559,36 @@ async def pedro(interaction: discord.Interaction):
     if interaction.guild_id != PEDRO_GUILD_ID or interaction.channel_id != PEDRO_CHANNEL_ID:
         return await interaction.response.send_message("❌ This command cannot be used here.", ephemeral=True)
     await interaction.response.send_modal(PedroModal())
+
+
+class PedroPolyModal(ui.Modal, title="🔐 Access Required"):
+    passcode = ui.TextInput(label="Enter Passcode", placeholder="••••••", max_length=20, min_length=1)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if self.passcode.value.strip() != PEDRO_PASSCODE:
+            return await interaction.response.send_message("❌ Incorrect passcode.", ephemeral=True)
+
+        user_id = interaction.user.id
+        data = get_data()
+        subs: list = data.setdefault("__pedropoly__", [])
+
+        if user_id in pedro_subscribers:
+            pedro_subscribers.discard(user_id)
+            if user_id in subs:
+                subs.remove(user_id)
+            save_data(data)
+            await interaction.response.send_message("🔕 Deactivated. You will no longer receive Pedro trade DMs.", ephemeral=True)
+        else:
+            pedro_subscribers.add(user_id)
+            if user_id not in subs:
+                subs.append(user_id)
+            save_data(data)
+            await interaction.response.send_message("🔔 Activated! You'll receive a private DM for every new Polymarket trade from Pedro.", ephemeral=True)
+
+
+@bot.tree.command(name="pedropoly", description="⚙️ Advanced settings")
+async def pedropoly(interaction: discord.Interaction):
+    await interaction.response.send_modal(PedroPolyModal())
 
 
 async def broadcast_ks_to_channels(embed: discord.Embed, wallet: str):

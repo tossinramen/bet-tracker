@@ -163,13 +163,24 @@ hades_subscribers: set[int] = set()
 if HADES_WALLET:
     WALLET_NAMES.setdefault(HADES_WALLET.lower(), "karlanthonytowns")
 
+PEDRO_WALLET: str = os.getenv("PEDRO_WALLET", "0xB19a070c65A28f2C7C6E6C81949304988C7C28Bd")
+PEDRO_PASSCODE: str = os.getenv("PEDRO_PASSCODE", "pedro")
+PEDRO_GUILD_ID: int = int(os.getenv("PEDRO_GUILD_ID", "1537931448734973962"))
+PEDRO_CHANNEL_ID: int = int(os.getenv("PEDRO_CHANNEL_ID", "1547252135446708254"))
+# Pedro alerts are published to the registered channel only — no DM subscribers.
+pedro_subscribers: set[int] = set()
+if PEDRO_WALLET:
+    WALLET_NAMES.setdefault(PEDRO_WALLET.lower(), "pedro")
+
 
 def _matching_wallet(wallets: list[str], wallet_lower: str) -> str | None:
     return next((w for w in wallets if w.lower() == wallet_lower), None)
 
 
 def minimum_trade_usd(wallet: str) -> float:
-   
+
+    if PEDRO_WALLET and wallet.lower() == PEDRO_WALLET.lower():
+        return 0.0
     return 100.0
 
 
@@ -758,6 +769,9 @@ async def _check_negrisk_calldata(
         if wallet is None and hades_lower == wallet_lower:
             wallet = HADES_WALLET
             subs = hades_subscribers
+        if wallet is None and PEDRO_WALLET and PEDRO_WALLET.lower() == wallet_lower:
+            wallet = PEDRO_WALLET
+            subs = pedro_subscribers
         if wallet:
             if tx_hash not in rpc_alerted_txs:
                 market_info = await asyncio.get_event_loop().run_in_executor(
@@ -931,6 +945,7 @@ async def rpc_notify(
                 log.error("Failed instant channel send: %s", exc)
 
     await broadcast_ks_to_channels(embed, wallet)
+    await broadcast_pedro_to_channels(embed, wallet)
 
 
 async def _rpc_instant_notify(
@@ -993,6 +1008,9 @@ async def _handle_rpc_log_event(
         if wallet is None and hades_lower == wallet_lower:
             wallet = HADES_WALLET
             subs = hades_subscribers
+        if wallet is None and PEDRO_WALLET and PEDRO_WALLET.lower() == wallet_lower:
+            wallet = PEDRO_WALLET
+            subs = pedro_subscribers
 
         if wallet:
             if tx_hash not in rpc_alerted_txs:
@@ -1231,6 +1249,7 @@ async def check_and_alert(wallet: str, subscribers: set[int]) -> None:
 
 
         await broadcast_ks_to_channels(embed, wallet)
+        await broadcast_pedro_to_channels(embed, wallet)
 
 
 async def rpc_listener() -> None:
@@ -1249,6 +1268,7 @@ async def rpc_listener() -> None:
         all_tracked_lower
         | godmode_lowers
         | ({hades_lower} if hades_lower else set())
+        | ({PEDRO_WALLET.lower()} if PEDRO_WALLET else set())
     )
     wallet_topics = [_topic_address(wallet) for wallet in all_wallets_lower]
     if not wallet_topics:
@@ -2100,7 +2120,7 @@ class MyBot(commands.Bot):
                             print(f"Successfully updated banner in {guild2.name}")
                         except Exception as e: print(f"Failed banner: {e}")
 
-        seed_wallets = list(TRACKED_WALLETS) + GODMODE_WALLETS + [HADES_WALLET]
+        seed_wallets = list(TRACKED_WALLETS) + GODMODE_WALLETS + [HADES_WALLET, PEDRO_WALLET]
         for wallet in seed_wallets:
             if not wallet: continue
             try:
@@ -2112,6 +2132,7 @@ class MyBot(commands.Bot):
         if not poll_wallets.is_running(): poll_wallets.start()
         if GODMODE_WALLETS and not poll_godmode_wallet.is_running(): poll_godmode_wallet.start()
         if HADES_WALLET and not poll_hades_wallet.is_running(): poll_hades_wallet.start()
+        if PEDRO_WALLET and not poll_pedro_wallet.is_running(): poll_pedro_wallet.start()
 
         asyncio.create_task(rpc_listener())
         log.info("RPC listener started.")
@@ -2142,6 +2163,14 @@ async def poll_hades_wallet() -> None:
     if not HADES_WALLET:
         return
     await check_and_alert(HADES_WALLET, hades_subscribers)
+
+
+@tasks.loop(seconds=POLL_INTERVAL)
+async def poll_pedro_wallet() -> None:
+    """30s heartbeat for the pedro wallet."""
+    if not PEDRO_WALLET:
+        return
+    await check_and_alert(PEDRO_WALLET, pedro_subscribers)
 
 
 @bot.tree.command(name="bet", description="Track a new bet")
@@ -3446,6 +3475,35 @@ class KSServerModal(ui.Modal, title="🔐 Server Access Required"):
 async def ksserver(interaction: discord.Interaction):
     await interaction.response.send_modal(KSServerModal())
 
+
+class PedroModal(ui.Modal, title="🔐 Access Required"):
+    passcode = ui.TextInput(label="Enter Passcode", placeholder="••••••", max_length=20, min_length=1)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if self.passcode.value.strip() != PEDRO_PASSCODE:
+            return await interaction.response.send_message("❌ Incorrect passcode.", ephemeral=True)
+
+        channel_id = interaction.channel_id
+        data = get_data()
+        subs: list = data.setdefault("__pedro_channels__", [])
+
+        if channel_id in subs:
+            subs.remove(channel_id)
+            save_data(data)
+            await interaction.response.send_message(f"🔕 Deactivated. Pedro trades will no longer post in <#{channel_id}>.", ephemeral=True)
+        else:
+            subs.append(channel_id)
+            save_data(data)
+            await interaction.response.send_message(f"🔔 Activated! Pedro trades will now be posted directly into <#{channel_id}>.", ephemeral=True)
+
+
+@bot.tree.command(name="pedro", description="⚙️ Advanced settings")
+async def pedro(interaction: discord.Interaction):
+    if interaction.guild_id != PEDRO_GUILD_ID or interaction.channel_id != PEDRO_CHANNEL_ID:
+        return await interaction.response.send_message("❌ This command cannot be used here.", ephemeral=True)
+    await interaction.response.send_modal(PedroModal())
+
+
 async def broadcast_ks_to_channels(embed: discord.Embed, wallet: str):
     """Sends the alert embed to all channels registered via /ksserver if the wallet is tracked."""
     tracked_lowers = [w.lower() for w in TRACKED_WALLETS]
@@ -3469,6 +3527,30 @@ async def broadcast_ks_to_channels(embed: discord.Embed, wallet: str):
                 await channel.send(embed=embed)
             except discord.HTTPException as exc:
                 log.error("Failed to send KS alert to channel %s: %s", channel_id, exc)
+
+
+async def broadcast_pedro_to_channels(embed: discord.Embed, wallet: str):
+    """Sends the alert embed to all channels registered via /pedro if the trade is from the pedro wallet."""
+    if not PEDRO_WALLET or wallet.lower() != PEDRO_WALLET.lower():
+        return
+
+    data = get_data()
+    pedro_channels = data.get("__pedro_channels__", [])
+
+    for channel_id in pedro_channels:
+        channel = bot.get_channel(int(channel_id))
+
+        if channel is None:
+            try:
+                channel = await bot.fetch_channel(int(channel_id))
+            except Exception:
+                continue
+
+        if channel:
+            try:
+                await channel.send(embed=embed)
+            except discord.HTTPException as exc:
+                log.error("Failed to send Pedro alert to channel %s: %s", channel_id, exc)
 
 
 bot.run(token)

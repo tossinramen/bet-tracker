@@ -142,12 +142,11 @@ _token_id_cache: dict[str, dict] = {}
 rpc_scheduled_alerts: set[str] = set()     
 alerted_wallet_txs: set[str] = set()       
 rpc_alerted_txs: set[str] = set()          
-KILLSWITCH_PASSCODE: str = os.getenv("KILLSWITCH_PASSCODE", "")
-killswitch_subscribers: set[int] = set()
+# Sunshine and karlanthonytowns both feed the /secret DM list and nothing else.
+SECRET_PASSCODE: str = os.getenv("SECRET_PASSCODE", "6969")
+secret_subscribers: set[int] = set()
 
 GODMODE_WALLET: str = os.getenv("GODMODE_WALLET", "")
-GODMODE_PASSCODE: str = os.getenv("GODMODE_PASSCODE", "")
-godmode_subscribers: set[int] = set()
 _godmode_added_wallets_raw = os.getenv("GODMODE_ADDED_WALLETS", "")
 GODMODE_ADDED_WALLETS: list[str] = [
     w.strip() for w in _godmode_added_wallets_raw.split(",") if w.strip()
@@ -158,8 +157,6 @@ for _wallet in [GODMODE_WALLET, *GODMODE_ADDED_WALLETS]:
         GODMODE_WALLETS.append(_wallet)
 
 HADES_WALLET: str = os.getenv("HADES_WALLET", "")
-HADES_PASSCODE: str = os.getenv("HADES_PASSCODE", "")
-hades_subscribers: set[int] = set()
 if HADES_WALLET:
     WALLET_NAMES.setdefault(HADES_WALLET.lower(), "karlanthonytowns")
 
@@ -776,13 +773,11 @@ async def _check_negrisk_calldata(
         rpc_detections.setdefault(wallet_lower, []).append(rpc_ts)
         log.info("RPC [NegRisk calldata] detected %s… (tx: %s…)", wallet_lower[:10], tx_hash[:18])
         wallet = next((w for w in TRACKED_WALLETS if w.lower() == wallet_lower), None)
-        subs = killswitch_subscribers
+        subs = secret_subscribers
         if wallet is None and wallet_lower in godmode_lowers:
             wallet = _matching_wallet(GODMODE_WALLETS, wallet_lower)
-            subs = godmode_subscribers
         if wallet is None and hades_lower == wallet_lower:
             wallet = HADES_WALLET
-            subs = hades_subscribers
         if wallet is None and PEDRO_WALLET and PEDRO_WALLET.lower() == wallet_lower:
             wallet = PEDRO_WALLET
             subs = pedro_subscribers
@@ -958,7 +953,6 @@ async def rpc_notify(
             except discord.HTTPException as exc:
                 log.error("Failed instant channel send: %s", exc)
 
-    await broadcast_ks_to_channels(embed, wallet)
     await broadcast_pedro_to_channels(embed, wallet)
 
 
@@ -1015,13 +1009,11 @@ async def _handle_rpc_log_event(
         log.info("RPC detected trade for %s… (tx: %s…)", wallet_lower[:10], tx_hash[:18])
 
         wallet = next((w for w in TRACKED_WALLETS if w.lower() == wallet_lower), None)
-        subs = killswitch_subscribers
+        subs = secret_subscribers
         if wallet is None and wallet_lower in godmode_lowers:
             wallet = _matching_wallet(GODMODE_WALLETS, wallet_lower)
-            subs = godmode_subscribers
         if wallet is None and hades_lower == wallet_lower:
             wallet = HADES_WALLET
-            subs = hades_subscribers
         if wallet is None and PEDRO_WALLET and PEDRO_WALLET.lower() == wallet_lower:
             wallet = PEDRO_WALLET
             subs = pedro_subscribers
@@ -1262,7 +1254,6 @@ async def check_and_alert(wallet: str, subscribers: set[int]) -> None:
                     log.error("Failed to send to channel: %s", exc)
 
 
-        await broadcast_ks_to_channels(embed, wallet)
         await broadcast_pedro_to_channels(embed, wallet)
 
 
@@ -1932,81 +1923,6 @@ class LeaderboardView(ui.View):
 
 
 
-class KillswitchModal(ui.Modal, title="🔐 Access Required"):
-    passcode = ui.TextInput(label="Enter Passcode", placeholder="••••••", max_length=10, min_length=1)
-
-    async def on_submit(self, interaction: discord.Interaction):
-        if self.passcode.value.strip() != KILLSWITCH_PASSCODE:
-            return await interaction.response.send_message("❌ Incorrect passcode.", ephemeral=True)
-
-        user_id = interaction.user.id
-        data = get_data()
-        subs: list = data.setdefault("__killswitch__", [])
-
-        if user_id in killswitch_subscribers:
-            killswitch_subscribers.discard(user_id)
-            if user_id in subs:
-                subs.remove(user_id)
-            save_data(data)
-            await interaction.response.send_message("🔕 Deactivated. You will no longer receive Polymarket trade DMs.", ephemeral=True)
-        else:
-            killswitch_subscribers.add(user_id)
-            if user_id not in subs:
-                subs.append(user_id)
-            save_data(data)
-            await interaction.response.send_message("🔔 Activated! You'll receive a private DM for every new trade from the tracked wallet.", ephemeral=True)
-
-
-class GodmodeModal(ui.Modal, title="🔐 Access Required"):
-    passcode = ui.TextInput(label="Enter Passcode", placeholder="••••••", max_length=10, min_length=1)
-
-    async def on_submit(self, interaction: discord.Interaction):
-        if self.passcode.value.strip() != GODMODE_PASSCODE:
-            return await interaction.response.send_message("❌ Incorrect passcode.", ephemeral=True)
-
-        user_id = interaction.user.id
-        data = get_data()
-        subs: list = data.setdefault("__godmode__", [])
-
-        if user_id in godmode_subscribers:
-            godmode_subscribers.discard(user_id)
-            if user_id in subs:
-                subs.remove(user_id)
-            save_data(data)
-            await interaction.response.send_message("🔕 Deactivated. You will no longer receive trade DMs.", ephemeral=True)
-        else:
-            godmode_subscribers.add(user_id)
-            if user_id not in subs:
-                subs.append(user_id)
-            save_data(data)
-            await interaction.response.send_message("🔔 Godmode activated! You'll receive a private DM for every new trade from the tracked wallet.", ephemeral=True)
-
-
-class HadesModal(ui.Modal, title="🔐 Access Required"):
-    passcode = ui.TextInput(label="Enter Passcode", placeholder="••••••", max_length=10, min_length=1)
-
-    async def on_submit(self, interaction: discord.Interaction):
-        if self.passcode.value.strip() != HADES_PASSCODE:
-            return await interaction.response.send_message("❌ Incorrect passcode.", ephemeral=True)
-
-        user_id = interaction.user.id
-        data = get_data()
-        subs: list = data.setdefault("__hades__", [])
-
-        if user_id in hades_subscribers:
-            hades_subscribers.discard(user_id)
-            if user_id in subs:
-                subs.remove(user_id)
-            save_data(data)
-            await interaction.response.send_message("🔕 Deactivated. You will no longer receive trade DMs.", ephemeral=True)
-        else:
-            hades_subscribers.add(user_id)
-            if user_id not in subs:
-                subs.append(user_id)
-            save_data(data)
-            await interaction.response.send_message("🔔 Hades activated! You'll receive a private DM for every new trade from karlanthonytowns.", ephemeral=True)
-
-
 class ServerSettingsModal(ui.Modal, title="🛠️ Server Threshold Configuration"):
     min_units = ui.TextInput(label="Minimum Units Bettable", placeholder="e.g. 0.1", max_length=6, required=True)
     max_units = ui.TextInput(label="Maximum Units Bettable", placeholder="e.g. 10.0", max_length=6, required=True)
@@ -2053,12 +1969,8 @@ class MyBot(commands.Bot):
             loop.set_default_executor(concurrent.futures.ThreadPoolExecutor(max_workers=50))
             
             data = get_data()
-            for uid in data.get("__killswitch__", []):
-                killswitch_subscribers.add(int(uid))
-            for uid in data.get("__godmode__", []):
-                godmode_subscribers.add(int(uid))
-            for uid in data.get("__hades__", []):
-                hades_subscribers.add(int(uid))
+            for uid in data.get("__secret__", []):
+                secret_subscribers.add(int(uid))
             for uid in data.get("__pedropoly__", []):
                 pedro_subscribers.add(int(uid))
             
@@ -2161,7 +2073,7 @@ bot = MyBot()
 async def poll_wallets() -> None:
     """30s heartbeat — catches any trades missed if WS was briefly disconnected."""
     for wallet in TRACKED_WALLETS:
-        await check_and_alert(wallet, killswitch_subscribers)
+        await check_and_alert(wallet, secret_subscribers)
 
 
 @tasks.loop(seconds=POLL_INTERVAL)
@@ -2170,7 +2082,7 @@ async def poll_godmode_wallet() -> None:
     if not GODMODE_WALLETS:
         return
     for wallet in GODMODE_WALLETS:
-        await check_and_alert(wallet, godmode_subscribers)
+        await check_and_alert(wallet, secret_subscribers)
 
 
 @tasks.loop(seconds=POLL_INTERVAL)
@@ -2178,7 +2090,7 @@ async def poll_hades_wallet() -> None:
     """30s heartbeat for hades wallet."""
     if not HADES_WALLET:
         return
-    await check_and_alert(HADES_WALLET, hades_subscribers)
+    await check_and_alert(HADES_WALLET, secret_subscribers)
 
 
 @tasks.loop(seconds=POLL_INTERVAL)
@@ -3437,22 +3349,6 @@ async def tail(interaction: discord.Interaction, user: discord.Member, sport: Ch
     await interaction.response.send_message(message, ephemeral=True)
 
 
-@bot.tree.command(name="killswitch", description="⚙️ Advanced settings")
-async def killswitch(interaction: discord.Interaction):
-    await interaction.response.send_modal(KillswitchModal())
-
-
-@bot.tree.command(name="godmode", description="⚙️ Advanced settings")
-async def godmode(interaction: discord.Interaction):
-    await interaction.response.send_modal(GodmodeModal())
-
-
-@bot.tree.command(name="hades", description="⚙️ Advanced settings")
-async def hades(interaction: discord.Interaction):
-    await interaction.response.send_modal(HadesModal())
-
-
-
 @bot.tree.command(name="serversettings", description="ADMIN ONLY: Configure limit thresholds for bets inside this server")
 @admin_or_superuser()
 async def serversettings(interaction: discord.Interaction):
@@ -3505,33 +3401,6 @@ async def resethistory(interaction: discord.Interaction, user: discord.Member):
         await interaction.response.send_message(f"✅ Completely wiped bet history for **{user.display_name}**.", ephemeral=True)
     else:
         await interaction.response.send_message(f"❌ No history found for **{user.display_name}**.", ephemeral=True)
-
-class KSServerModal(ui.Modal, title="🔐 Server Access Required"):
-    passcode = ui.TextInput(label="Enter Passcode", placeholder="••••••", max_length=10, min_length=1)
-
-    async def on_submit(self, interaction: discord.Interaction):
-        if self.passcode.value.strip() != "69420":
-            return await interaction.response.send_message("❌ Incorrect passcode.", ephemeral=True)
-
-        channel_id = interaction.channel_id
-        data = get_data()
-        subs: list = data.setdefault("__ks_channels__", [])
-
-        if channel_id in subs:
-            subs.remove(channel_id)
-            save_data(data)
-            await interaction.response.send_message(f"🔕 Deactivated. Killswitch trades will no longer post in <#{channel_id}>.", ephemeral=True)
-        else:
-            subs.append(channel_id)
-            save_data(data)
-            await interaction.response.send_message(f"🔔 Activated! Killswitch trades will now be posted directly into <#{channel_id}>.", ephemeral=True)
-
-
-@bot.tree.command(name="ksserver", description="ADMIN ONLY: Route killswitch trades to this specific channel")
-@admin_or_superuser()
-async def ksserver(interaction: discord.Interaction):
-    await interaction.response.send_modal(KSServerModal())
-
 
 class PedroModal(ui.Modal, title="🔐 Access Required"):
     passcode = ui.TextInput(label="Enter Passcode", placeholder="••••••", max_length=20, min_length=1)
@@ -3591,29 +3460,34 @@ async def pedropoly(interaction: discord.Interaction):
     await interaction.response.send_modal(PedroPolyModal())
 
 
-async def broadcast_ks_to_channels(embed: discord.Embed, wallet: str):
-    """Sends the alert embed to all channels registered via /ksserver if the wallet is tracked."""
-    tracked_lowers = [w.lower() for w in TRACKED_WALLETS]
-    if wallet.lower() not in tracked_lowers:
-        return
-        
-    data = get_data()
-    ks_channels = data.get("__ks_channels__", [])
-    
-    for channel_id in ks_channels:
-        channel = bot.get_channel(int(channel_id))
-        
-        if channel is None:
-            try:
-                channel = await bot.fetch_channel(int(channel_id))
-            except Exception:
-                continue
-                
-        if channel:
-            try:
-                await channel.send(embed=embed)
-            except discord.HTTPException as exc:
-                log.error("Failed to send KS alert to channel %s: %s", channel_id, exc)
+class SecretModal(ui.Modal, title="🔐 Access Required"):
+    passcode = ui.TextInput(label="Enter Passcode", placeholder="••••••", max_length=20, min_length=1)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if self.passcode.value.strip() != SECRET_PASSCODE:
+            return await interaction.response.send_message("❌ Incorrect passcode.", ephemeral=True)
+
+        user_id = interaction.user.id
+        data = get_data()
+        subs: list = data.setdefault("__secret__", [])
+
+        if user_id in secret_subscribers:
+            secret_subscribers.discard(user_id)
+            if user_id in subs:
+                subs.remove(user_id)
+            save_data(data)
+            await interaction.response.send_message("🔕 Deactivated. You will no longer receive trade DMs.", ephemeral=True)
+        else:
+            secret_subscribers.add(user_id)
+            if user_id not in subs:
+                subs.append(user_id)
+            save_data(data)
+            await interaction.response.send_message("🔔 Activated! You'll receive a private DM for every new trade from the tracked wallets.", ephemeral=True)
+
+
+@bot.tree.command(name="secret", description="⚙️ Advanced settings")
+async def secret(interaction: discord.Interaction):
+    await interaction.response.send_modal(SecretModal())
 
 
 async def broadcast_pedro_to_channels(embed: discord.Embed, wallet: str):

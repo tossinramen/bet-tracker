@@ -403,6 +403,61 @@ async def mirror_settle_reaction(bet_id: str, status: str | None) -> None:
         save_data(data)
 
 
+def remember_slip(user_key: str, bet_id: str, message) -> None:
+    """Record where a bet's slip was posted so /pending can mark it when settled."""
+    data = get_data()
+    for b in data.get(user_key, []):
+        if b["bet_id"] == bet_id:
+            b["slip"] = [message.channel.id, message.id]
+            save_data(data)
+            return
+
+
+async def mark_slip_reaction(user_key: str, bet_id: str, status: str | None) -> None:
+    """React on the original slip with how the bet was graded, as the bot.
+
+    Used when a bet is settled away from the slip (e.g. /pending), so the slip
+    still shows the result. Pass status=None to clear it when a bet reverts to
+    Pending. Bets posted before slips were remembered are skipped.
+    """
+    data = get_data()
+    bet = next((b for b in data.get(user_key, []) if b["bet_id"] == bet_id), None)
+    if not bet or not bet.get("slip"):
+        return
+
+    previous = bet.get("slip_emoji")
+    emoji = SETTLE_EMOJI.get(status) if status else None
+    if emoji == previous:
+        return
+
+    try:
+        channel_id, message_id = int(bet["slip"][0]), int(bet["slip"][1])
+    except (TypeError, ValueError, IndexError):
+        return
+    message = bot.get_partial_messageable(channel_id).get_partial_message(message_id)
+
+    if previous:
+        try:
+            await message.remove_reaction(previous, bot.user)
+        except Exception:
+            pass
+    if emoji:
+        try:
+            await message.add_reaction(emoji)
+        except Exception:
+            pass
+
+    data = get_data()
+    for b in data.get(user_key, []):
+        if b["bet_id"] == bet_id:
+            if emoji:
+                b["slip_emoji"] = emoji
+            else:
+                b.pop("slip_emoji", None)
+            save_data(data)
+            break
+
+
 def stamp_settled(bet: dict, guild_id: int | str) -> None:
     """Record when a bet was graded, so /serverpnl can plot P/L at the moment it
     was realised rather than at the moment the bet was placed."""
@@ -1563,6 +1618,7 @@ class CashoutModal(ui.Modal, title="Cash Out Bet"):
 
         if settled:
             asyncio.create_task(mirror_settle_reaction(bet['bet_id'], "Cashed Out"))
+            asyncio.create_task(mark_slip_reaction(user_key, bet['bet_id'], "Cashed Out"))
 
         bet_id = bet['bet_id']
         self.pending_view.pending_bets.pop(self.pending_view.current_index)
@@ -1663,6 +1719,7 @@ class PendingBetView(ui.View):
 
         if settled:
             asyncio.create_task(mirror_settle_reaction(bet['bet_id'], status))
+            asyncio.create_task(mark_slip_reaction(user_key, bet['bet_id'], status))
 
         bet_id = bet['bet_id']
         self.pending_bets.pop(self.current_index)
@@ -2165,7 +2222,8 @@ async def bet(interaction: discord.Interaction, sport: Choice[str], pick: str, u
     if relocate:
         try:
             private_channel = bot.get_channel(PRIVATE_BET_CHANNEL_ID) or await bot.fetch_channel(PRIVATE_BET_CHANNEL_ID)
-            await private_channel.send(embed=embed)
+            slip = await private_channel.send(embed=embed)
+            remember_slip(user_key, bet_id, slip)
             await interaction.followup.send(
                 f"🔒 Posted your slip in {private_channel.mention} to keep it private.", ephemeral=True
             )
@@ -2176,7 +2234,8 @@ async def bet(interaction: discord.Interaction, sport: Choice[str], pick: str, u
                 ephemeral=True,
             )
     else:
-        await interaction.followup.send(embed=embed)
+        slip = await interaction.followup.send(embed=embed, wait=True)
+        remember_slip(user_key, bet_id, slip)
 
     # A public ping or Telegram post would give away a bet nobody was meant to see.
     if ping is not None and not private:
@@ -2323,6 +2382,7 @@ async def on_raw_reaction_remove(payload):
                         b.pop("settled_at", None)
                         save_data(data)
                         asyncio.create_task(mirror_settle_reaction(bet_id, None))
+                        asyncio.create_task(mark_slip_reaction(user_key, bet_id, None))
                         await channel.send(f"🔄 Bet `{bet_id}` set back to **Pending**.", delete_after=5)
                         break
 

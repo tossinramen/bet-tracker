@@ -4,6 +4,7 @@ import io
 import json
 import logging
 import os
+import re
 import uuid
 from zoneinfo import ZoneInfo
 import aiohttp
@@ -2265,14 +2266,24 @@ async def bet(interaction: discord.Interaction, sport: Choice[str], pick: str, u
 
     
 
-    tailers = data.get("__tails__", {}).get(user_key, [])
+    await notify_tailers(
+        interaction.guild, user_key, interaction.user, sport.value, pick, units, display_odds, bet_id, private
+    )
+
+
+async def notify_tailers(
+    guild: discord.Guild, user_key: str, bettor, sport: str, pick: str,
+    units: float, display_odds: str, bet_id: str, private: bool = False,
+) -> None:
+    """DM everyone tailing this bettor a copy of the new slip."""
+    tailers = get_data().get("__tails__", {}).get(user_key, [])
     dm_refs: list[list[int]] = []
     for entry in tailers:
         tailer_id = tail_entry_id(entry)
         wanted_sports = tail_entry_sports(entry)
-        if wanted_sports and sport.value not in wanted_sports:
+        if wanted_sports and sport not in wanted_sports:
             continue
-        if private and not await may_tail_private(interaction.guild, tailer_id):
+        if private and not await may_tail_private(guild, tailer_id):
             continue
         try:
             tailer = await bot.fetch_user(int(tailer_id))
@@ -2281,12 +2292,12 @@ async def bet(interaction: discord.Interaction, sport: Choice[str], pick: str, u
                 description=f"**{pick}** • `{units}u` • `{display_odds}`"
             )
             dm_embed.set_author(
-                name=f"📣 {interaction.user.display_name} just posted a {sport.value} bet!",
-                icon_url=interaction.user.display_avatar.url
+                name=f"📣 {bettor.display_name} just posted a {sport} bet!",
+                icon_url=bettor.display_avatar.url
             )
             dm_embed.set_footer(text=f"ID: {bet_id}")
             sent = await tailer.send(
-                content=f"📣 **{interaction.user.display_name}** just posted a **{sport.value}** bet!",
+                content=f"📣 **{bettor.display_name}** just posted a **{sport}** bet!",
                 embed=dm_embed
             )
             dm_refs.append([sent.channel.id, sent.id])
@@ -2294,6 +2305,114 @@ async def bet(interaction: discord.Interaction, sport: Choice[str], pick: str, u
             pass
 
     remember_tail_dms(bet_id, dm_refs)
+
+
+# Bots allowed to post bets by @mentioning this bot, in the form
+#   @BetTracker bet <sport> | <pick> | <units>u | <odds>
+# Each bot is its own bettor, with its own P/L and tailers. Discord shows a bot
+# the content of messages that mention it, so no privileged intent is needed.
+BET_BOT_IDS = {
+    1548406554603036793,  # EsportsEdge
+}
+
+_MENTION_RE = re.compile(r"<@!?\d+>")
+
+
+def parse_bot_bet(content: str) -> tuple[str, str, float, float] | str:
+    """Parse a bot's bet message. Returns (sport, pick, units, odds) or an error."""
+    text = _MENTION_RE.sub("", content).strip()
+    if not text.lower().startswith("bet"):
+        return "Message must start with `bet`."
+    parts = [p.strip() for p in text[3:].split("|")]
+    if len(parts) != 4 or not all(parts):
+        return "Format: `bet <sport> | <pick> | <units>u | <odds>`"
+
+    sport_raw, pick, units_raw, odds_raw = parts
+    sport = next((s for s in SPORTS_LIST if s.lower() == sport_raw.lower()), None)
+    if sport is None:
+        return f"Unknown sport `{sport_raw}`. Use one of: {', '.join(SPORTS_LIST)}"
+    try:
+        units = float(units_raw.lower().removesuffix("u").strip())
+    except ValueError:
+        return f"Invalid units `{units_raw}`."
+    try:
+        odds = float(odds_raw)
+    except ValueError:
+        return f"Invalid odds `{odds_raw}`."
+    if units <= 0:
+        return "Units must be positive."
+    return sport, pick, units, odds
+
+
+@bot.listen("on_message")
+async def bot_bet_listener(message: discord.Message):
+    if message.author.id not in BET_BOT_IDS or message.guild is None:
+        return
+    if bot.user is None or bot.user not in message.mentions:
+        return
+
+    parsed = parse_bot_bet(message.content)
+    if isinstance(parsed, str):
+        await message.reply(f"❌ {parsed}", mention_author=False)
+        return
+    sport, pick, units, odds = parsed
+
+    data = get_data()
+    server_settings = data.get("__server_settings__", {}).get(str(message.guild.id))
+    if server_settings:
+        if not (server_settings["min_units"] <= units <= server_settings["max_units"]):
+            await message.reply(
+                f"❌ Wager units out of bounds for server config (`{server_settings['min_units']}u` - `{server_settings['max_units']}u`)",
+                mention_author=False,
+            )
+            return
+        if not (server_settings["min_odds"] <= odds <= server_settings["max_odds"]):
+            await message.reply(
+                f"❌ Wager odds outside bounds for server config (`{server_settings['min_odds']}` - `{server_settings['max_odds']}`)",
+                mention_author=False,
+            )
+            return
+
+    author = message.author
+    tz = get_guild_tz(message.guild.id)
+    user_key = f"{message.guild.id}_{author.id}"
+    bet_id = str(uuid.uuid4())[:8]
+    display_odds = format_odds(odds)
+
+    data.setdefault(user_key, []).append({
+        "bet_id": bet_id, "sport": sport, "pick": pick, "units": units,
+        "odds": convert_to_decimal(odds), "original_odds": odds, "status": "Pending",
+        "profit": 0.0, "user_name": author.display_name,
+        "timestamp": datetime.datetime.now(tz).isoformat()
+    })
+    save_data(data)
+
+    embed = discord.Embed(
+        color=discord.Color.red(),
+        description=f"**{pick}** •  `{units}u`  •  `{display_odds}`"
+    )
+    embed.set_author(name=f"{author.display_name}'s {sport} Bet", icon_url=author.display_avatar.url)
+    embed.set_footer(text=f"ID: {bet_id} • {message.created_at.astimezone(tz).strftime('%I:%M %p')}")
+
+    try:
+        slip = await message.reply(embed=embed, mention_author=False)
+        remember_slip(user_key, bet_id, slip)
+    except Exception as exc:
+        log.error("Could not post slip for bot bet %s: %s", bet_id, exc)
+
+    if message.guild.id == TARGET_GUILD_ID:
+        tg_msg = (
+            f"📣 <b>New Bet Placed!</b>\n\n"
+            f"👤 <b>Bettor:</b> {author.display_name}\n"
+            f"🏅 <b>Sport:</b> {sport}\n"
+            f"🎯 <b>Pick:</b> {pick}\n"
+            f"💰 <b>Wager:</b> {units}u\n"
+            f"📈 <b>Odds:</b> {display_odds}\n\n"
+            f"🆔 <code>{bet_id}</code>"
+        )
+        asyncio.create_task(send_to_telegram(tg_msg))
+
+    await notify_tailers(message.guild, user_key, author, sport, pick, units, display_odds, bet_id)
 
 
 @bot.event
@@ -3349,7 +3468,7 @@ async def pendingall(interaction: discord.Interaction):
 async def tail(interaction: discord.Interaction, user: discord.Member, sport: Choice[str] = None):
     if user.id == interaction.user.id:
         return await interaction.response.send_message("❌ You can't tail yourself.", ephemeral=True)
-    if user.bot:
+    if user.bot and user.id not in BET_BOT_IDS:
         return await interaction.response.send_message("❌ You can't tail a bot.", ephemeral=True)
     if is_private_bettor(user.id) and not can_view_private(interaction.user):
         return await interaction.response.send_message(PRIVATE_DENIED, ephemeral=True)

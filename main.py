@@ -175,7 +175,12 @@ if PEDRO_WALLET:
 # access there through Whop. /substats and /submembers read live from Whop.
 VERITAS_GUILD_ID: int = 1571624620539248761
 VERITAS_NAME = "Veritas"
-VERITAS_AVATAR_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "veritas.png")
+_BOT_DIR = os.path.dirname(os.path.abspath(__file__))
+# First one that exists wins, so the image works whether or not it's in assets/.
+VERITAS_AVATAR_PATHS = (
+    os.path.join(_BOT_DIR, "assets", "veritas.png"),
+    os.path.join(_BOT_DIR, "veritas.png"),
+)
 VERITAS_WHOP_URL = "https://whop.com/vespera-sports/subscription-to-vespera-sports/"
 WHOP_API_KEY: str = os.getenv("WHOP_API_KEY", "").strip()
 # Optional: only count memberships of this product (prod_...). Blank counts every product.
@@ -3368,12 +3373,12 @@ async def apply_veritas_branding(client: commands.Bot) -> None:
         except Exception as exc:
             log.error("Failed to set Veritas nickname: %s", exc)
 
-    try:
-        with open(VERITAS_AVATAR_PATH, "rb") as f:
-            avatar_data = f.read()
-    except OSError:
-        log.warning("Veritas avatar not found at %s; skipping avatar.", VERITAS_AVATAR_PATH)
+    avatar_path = next((p for p in VERITAS_AVATAR_PATHS if os.path.isfile(p)), None)
+    if avatar_path is None:
+        log.warning("Veritas avatar not found at %s; skipping avatar.", " or ".join(VERITAS_AVATAR_PATHS))
         return
+    with open(avatar_path, "rb") as f:
+        avatar_data = f.read()
 
     # Avatar changes are rate limited, so only upload when the image changes.
     digest = hashlib.sha256(avatar_data).hexdigest()
@@ -3468,16 +3473,17 @@ async def _load_subs_or_reply(interaction: discord.Interaction) -> list[dict] | 
         return None
 
 
-@bot.tree.command(name="subscribe", description="Subscribe to Vespera Sports")
+@bot.tree.command(name="subscribe", description="Subscribe to Veritas Sports")
 @app_commands.guilds(discord.Object(VERITAS_GUILD_ID))
 async def subscribe(interaction: discord.Interaction):
     embed = discord.Embed(
-        title="⭐ Subscribe to Vespera Sports",
+        title="Subscribe to Veritas Sports",
         description=(
             "Click the button below to subscribe through Whop.\n\n"
             "After checkout, **connect your Discord account on Whop** so your subscription is linked to you here."
         ),
-        color=discord.Color.gold(),
+        # Discord treats 0x000000 as "no colour" and draws grey, so use near-black.
+        color=discord.Color(0x010101),
     )
     view = ui.View()
     view.add_item(ui.Button(label="Subscribe on Whop", style=discord.ButtonStyle.link, url=VERITAS_WHOP_URL))
@@ -3500,7 +3506,7 @@ async def substats(interaction: discord.Interaction):
     trialing = sum(1 for s in subs if s["status"] == "trialing")
     unlinked = sum(1 for s in subs if not s["discord_id"])
 
-    embed = discord.Embed(title="📊 Subscriber Stats", color=discord.Color.gold())
+    embed = discord.Embed(title="📊 Subscriber Stats", color=discord.Color(0x010101))
     embed.add_field(name="Total Subscribers", value=f"**{len(subs)}**", inline=False)
     embed.add_field(
         name="By Method",
@@ -3536,7 +3542,7 @@ class SubMembersView(ui.View):
         embed = discord.Embed(
             title=f"👥 Subscribers ({len(self.subs)})",
             description="\n".join(lines) or "No subscribers yet.",
-            color=discord.Color.gold(),
+            color=discord.Color(0x010101),
         )
         embed.set_footer(text=f"Page {self.page + 1} of {self.pages} • oldest first")
         return embed
@@ -3621,7 +3627,7 @@ async def help(interaction: discord.Interaction):
         embed.add_field(
             name="💳 Subscription",
             value=(
-                "⭐ **/subscribe**\nGet the link to subscribe to Vespera Sports.\n\n"
+                "⭐ **/subscribe**\nGet the link to subscribe to Veritas Sports.\n\n"
                 "📊 **/substats** · 👥 **/submembers**\nADMIN ONLY: subscriber count and who's subscribed."
             ),
             inline=False,

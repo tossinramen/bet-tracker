@@ -5,6 +5,7 @@ import io
 import json
 import logging
 import os
+import random
 import re
 import uuid
 from zoneinfo import ZoneInfo
@@ -42,13 +43,7 @@ token: str = os.getenv("DISCORD_TOKEN", "")
 POLY_CHANNEL_ID: int = int(os.getenv("CHANNEL_ID", "0"))
 POLL_INTERVAL: float = 2.0 
 
-# Non-privileged intents only. The bot is driven entirely by slash commands and
-# reaction events, and it never reads message content:
-#   - the only messages it inspects are its own bet slips, fetched over REST
-#   - reaction events carry `payload.member` on their own
-#   - member lookups go through fetch_member (REST), and the member cache is off
-# Do not re-enable members/message_content without also re-requesting them in the
-# Developer Portal, or the gateway will reject the connection with code 4014.
+
 intents = discord.Intents.default()
 intents.reactions = True
 
@@ -166,25 +161,60 @@ PEDRO_WALLET: str = os.getenv("PEDRO_WALLET", "0xB19a070c65A28f2C7C6E6C819493049
 PEDRO_PASSCODE: str = os.getenv("PEDRO_PASSCODE", "pedro")
 PEDRO_GUILD_ID: int = int(os.getenv("PEDRO_GUILD_ID", "1537931448734973962"))
 PEDRO_CHANNEL_ID: int = int(os.getenv("PEDRO_CHANNEL_ID", "1547252135446708254"))
-# Pedro alerts go to the channel registered via /pedro and to /pedropoly DM subscribers.
+
 pedro_subscribers: set[int] = set()
 if PEDRO_WALLET:
     WALLET_NAMES.setdefault(PEDRO_WALLET.lower(), "pedro")
 
-# Veritas: the bot goes by this name and avatar on one server only, and sells
-# access there through Whop. /substats and /submembers read live from Whop.
+
 VERITAS_GUILD_ID: int = 1571624620539248761
 VERITAS_NAME = "Veritas"
 _BOT_DIR = os.path.dirname(os.path.abspath(__file__))
-# First one that exists wins, so the image works whether or not it's in assets/.
+
 VERITAS_AVATAR_PATHS = (
     os.path.join(_BOT_DIR, "assets", "veritas.png"),
     os.path.join(_BOT_DIR, "veritas.png"),
 )
 VERITAS_WHOP_URL = "https://whop.com/vespera-sports/subscription-to-vespera-sports/"
 WHOP_API_KEY: str = os.getenv("WHOP_API_KEY", "").strip()
-# Optional: only count memberships of this product (prod_...). Blank counts every product.
+
 WHOP_PRODUCT_ID: str = os.getenv("WHOP_PRODUCT_ID", "").strip()
+
+
+SUB_ROLE_ID = 1571634846533685359
+SUB_PRICE_USD = 39.99
+
+SUB_PERIOD_DAYS = 30
+SUB_REMIND_DAYS = 3
+CRYPTO_INVOICE_MINUTES = 60
+
+CRYPTO_LATE_GRACE_HOURS = 24
+_POLYGON_STABLECOINS = {  
+    "0xc2132d05d31c914a87c6611c10748aeb04b58e8f": "USDT",
+    "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359": "USDC",  
+}
+
+
+CRYPTO_RECEIVE_ADDRESSES: dict[str, str] = {  # kept in the original checksum case for display
+    sym: addr
+    for sym, addr in (
+        ("USDT", os.getenv("CRYPTO_USDT_ADDRESS", "").strip()),
+        ("USDC", os.getenv("CRYPTO_USDC_ADDRESS", "").strip()),
+    )
+    if addr
+}
+# Each payment request is a whole-cent amount in this range that nobody else is
+# using, so it's easy to type but still identifies the payer.
+CRYPTO_AMOUNT_MIN_CENTS = 3990
+CRYPTO_AMOUNT_MAX_CENTS = 4100
+# A payment claimed by tx hash (wrong amount, exchange fee taken out) must be at least this.
+CRYPTO_MIN_CLAIM_CENTS = 3900
+CRYPTO_TOKENS = {addr: sym for addr, sym in _POLYGON_STABLECOINS.items() if sym in CRYPTO_RECEIVE_ADDRESSES}
+CRYPTO_TOKENS_LABEL = " or ".join(CRYPTO_RECEIVE_ADDRESSES) or "USDT"
+ERC20_TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+CRYPTO_CONFIRMATIONS = 5
+CRYPTO_MAX_BLOCK_SPAN = 500
+SUBS_FILE = "subs.json"
 
 
 def _matching_wallet(wallets: list[str], wallet_lower: str) -> str | None:
@@ -2127,6 +2157,8 @@ class MyBot(commands.Bot):
                         except Exception as e: print(f"Failed banner: {e}")
 
         await apply_veritas_branding(self)
+        if not crypto_payment_loop.is_running(): crypto_payment_loop.start()
+        if not sub_expiry_loop.is_running(): sub_expiry_loop.start()
 
         seed_wallets = list(TRACKED_WALLETS) + GODMODE_WALLETS + [HADES_WALLET, PEDRO_WALLET]
         for wallet in seed_wallets:
@@ -3158,7 +3190,7 @@ class PnLView(ui.View):
             None, render_pnl_chart, points, stats, self.range_key, self.chart_title
         )
 
-        # Discord caches attachments by name, so each render needs a fresh one.
+       
         self._render += 1
         filename = f"{self.file_prefix}_{self.range_key.lower()}_{self._render}.png"
 
@@ -3380,7 +3412,7 @@ async def apply_veritas_branding(client: commands.Bot) -> None:
     with open(avatar_path, "rb") as f:
         avatar_data = f.read()
 
-    # Avatar changes are rate limited, so only upload when the image changes.
+   
     digest = hashlib.sha256(avatar_data).hexdigest()
     data = get_data()
     branding = data.setdefault("__branding__", {})
@@ -3395,8 +3427,7 @@ async def apply_veritas_branding(client: commands.Bot) -> None:
         log.error("Failed to set Veritas avatar: %s", exc)
 
 
-# Statuses that count as a current subscriber. A membership set to cancel at
-# period end stays "active" until it lapses, so it still counts.
+
 WHOP_SUB_STATUSES = ("active", "trialing")
 WHOP_CACHE_SECONDS = 300
 _whop_cache: dict = {"at": 0.0, "subs": None}
@@ -3461,33 +3492,615 @@ def _whop_timestamp(iso: str | None) -> str:
         return iso[:10]
 
 
-async def _load_subs_or_reply(interaction: discord.Interaction) -> list[dict] | None:
-    if not WHOP_API_KEY:
-        await interaction.followup.send("❌ Whop isn't connected yet: `WHOP_API_KEY` is missing from `.env`.", ephemeral=True)
+def get_subs() -> dict:
+    """Crypto/manual subscription state. Kept out of bets.json so the 30s payment
+    poll doesn't re-read the whole bet history."""
+    if os.path.exists(SUBS_FILE):
+        with open(SUBS_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    return {}
+
+
+def save_subs(subs: dict) -> None:
+    # Write then swap, so a crash mid-write can't wipe everyone's subscription.
+    tmp = SUBS_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(subs, f, indent=2, ensure_ascii=False)
+    os.replace(tmp, SUBS_FILE)
+
+
+def _utcnow() -> datetime.datetime:
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def _parse_utc(iso: str) -> datetime.datetime:
+    return datetime.datetime.fromisoformat(iso.replace("Z", "+00:00"))
+
+
+def _format_token_amount(units: int) -> str:
+    """6-decimal token units as a plain amount: 40370000 -> 40.37, 40371500 -> 40.3715."""
+    whole, frac = f"{units / 1_000_000:.6f}".split(".")
+    return f"{whole}.{frac.rstrip('0').ljust(2, '0')}"
+
+
+def crypto_ready() -> bool:
+   
+    return bool(CRYPTO_RECEIVE_ADDRESSES and POLYGON_RPC_HTTP_URL and CRYPTO_TOKENS)
+
+
+def active_crypto_sub(user_id: int | str) -> dict | None:
+    m = get_subs().get("members", {}).get(str(user_id))
+    if m and m.get("active") and _parse_utc(m["expires_at"]) > _utcnow():
+        return m
+    return None
+
+
+def _prune_invoices(subs: dict) -> bool:
+    """Drop requests too old to ever match, and old paid ones. True if any went."""
+    invoices = subs.get("invoices", {})
+    now = _utcnow()
+    grace_cutoff = now - datetime.timedelta(hours=CRYPTO_LATE_GRACE_HOURS)
+    paid_cutoff = now - datetime.timedelta(days=90)
+    stale = [
+        iid for iid, inv in invoices.items()
+        if (inv["status"] == "open" and _parse_utc(inv["created_at"]) < grace_cutoff)
+        or (inv["status"] == "paid" and _parse_utc(inv["created_at"]) < paid_cutoff)
+    ]
+    for iid in stale:
+        del invoices[iid]
+    return bool(stale)
+
+
+def _cents(units: int) -> int:
+    """Token units (6 decimals) to whole cents, ignoring any dust below a cent."""
+    return units // 10_000
+
+
+def get_or_create_crypto_invoice(user_id: int, token: str) -> dict | None:
+    """The user's current payment request in this coin, or a new one with a unique amount.
+
+    The amount is a whole-cent value between CRYPTO_AMOUNT_MIN_CENTS and
+    CRYPTO_AMOUNT_MAX_CENTS that no other matchable request is using, which is
+    how a deposit is tied to a person. Returns None if every amount is taken.
+    """
+    subs = get_subs()
+    invoices = subs.setdefault("invoices", {})
+    now = _utcnow()
+    _prune_invoices(subs)
+
+    for inv in invoices.values():
+        if (inv["user_id"] == str(user_id) and inv["status"] == "open" and inv.get("token") == token
+                and _parse_utc(inv["expires_at"]) > now):
+            return inv
+
+    taken = {_cents(inv["amount_units"]) for inv in invoices.values() if inv["status"] == "open"}
+    free = [c for c in range(CRYPTO_AMOUNT_MIN_CENTS, CRYPTO_AMOUNT_MAX_CENTS + 1) if c not in taken]
+    if not free:
         return None
+
+    invoice = {
+        "id": str(uuid.uuid4())[:8],
+        "user_id": str(user_id),
+        "token": token,
+        "amount_units": random.choice(free) * 10_000,
+        "created_at": now.isoformat(),
+        "expires_at": (now + datetime.timedelta(minutes=CRYPTO_INVOICE_MINUTES)).isoformat(),
+        "status": "open",
+    }
+    invoices[invoice["id"]] = invoice
+    save_subs(subs)
+    return invoice
+
+
+async def _dm_user(user_id: int | str, content: str) -> None:
     try:
-        return await fetch_whop_subscribers()
+        user = await bot.fetch_user(int(user_id))
+        await user.send(content)
+    except Exception:
+        pass
+
+
+async def grant_sub(user_id: int | str, days: int, method: str, tx: str | None = None) -> datetime.datetime:
+    """Record a sub (extending any active one) and give the sub role."""
+    uid = str(user_id)
+    try:
+        username = (await bot.fetch_user(int(uid))).name
+    except Exception:
+        username = None
+
+    subs = get_subs()
+    members = subs.setdefault("members", {})
+    now = _utcnow()
+    current = members.get(uid)
+    if current and current.get("active") and _parse_utc(current["expires_at"]) > now:
+        expires = _parse_utc(current["expires_at"]) + datetime.timedelta(days=days)
+        since = current["since"]
+    else:
+        expires = now + datetime.timedelta(days=days)
+        since = now.isoformat()
+    members[uid] = {
+        "method": method,
+        "since": since,
+        "expires_at": expires.isoformat(),
+        "active": True,
+        "reminded": False,
+        "username": username or (current or {}).get("username"),
+        "last_tx": tx or (current or {}).get("last_tx"),
+    }
+    save_subs(subs)
+
+    try:
+        await bot.http.add_role(VERITAS_GUILD_ID, int(uid), SUB_ROLE_ID, reason=f"{method} subscription")
     except Exception as exc:
-        log.error("Whop fetch failed: %s", exc)
-        await interaction.followup.send("❌ Couldn't reach Whop right now. Try again in a minute.", ephemeral=True)
-        return None
+        log.error("Could not add sub role to %s: %s", uid, exc)
+    return expires
+
+
+async def revoke_sub(user_id: int | str, reason: str) -> bool:
+    """End a crypto/manual sub now and take the role. False if there was none."""
+    uid = str(user_id)
+    subs = get_subs()
+    m = subs.get("members", {}).get(uid)
+    if not m or not m.get("active"):
+        return False
+    m["active"] = False
+    m["expires_at"] = _utcnow().isoformat()
+    save_subs(subs)
+    try:
+        await bot.http.remove_role(VERITAS_GUILD_ID, int(uid), SUB_ROLE_ID, reason=reason)
+    except Exception as exc:
+        log.error("Could not remove sub role from %s: %s", uid, exc)
+    return True
+
+
+async def _apply_crypto_deposit(event: dict) -> None:
+    """Match one incoming token transfer to an open payment request."""
+    key = f"{event['transactionHash']}:{int(event['logIndex'], 16)}"
+    subs = get_subs()
+    seen = subs.setdefault("seen_tx", [])
+    if key in seen:
+        return
+    seen.append(key)
+    del seen[:-500]
+
+    amount = int(event["data"], 16)
+    token = CRYPTO_TOKENS.get(event["address"].lower(), "?")
+    tx = event["transactionHash"]
+    to_address = "0x" + event["topics"][2][-40:].lower()
+    if any(inv.get("tx") == tx for inv in subs.get("invoices", {}).values()):
+        save_subs(subs)
+        return
+
+    right_address = CRYPTO_RECEIVE_ADDRESSES.get(token, "").lower() == to_address
+    invoice = next(
+        (inv for inv in subs.get("invoices", {}).values()
+         if inv["status"] == "open" and inv.get("token") == token
+         and _cents(inv["amount_units"]) == _cents(amount)),
+        None,
+    ) if right_address else None
+
+    if invoice is None:
+        unmatched = subs.setdefault("unmatched", [])
+        unmatched.append({"tx": tx, "token": token, "amount_units": amount, "seen_at": _utcnow().isoformat()})
+        del unmatched[:-25]
+        save_subs(subs)
+        log.warning("Unmatched crypto deposit: %s %s in %s", _format_token_amount(amount), token, tx)
+        return
+
+    invoice.update(status="paid", tx=tx, token=token, paid_units=amount, paid_at=_utcnow().isoformat())
+    save_subs(subs)
+    await _finish_crypto_payment(invoice, amount, token, tx)
+
+
+# Live payment cards, so a confirmed payment can flip "Waiting..." to "received".
+# Discord only allows editing an interaction reply for 15 minutes; after that the
+# DM is the confirmation.
+_payment_cards: dict[str, discord.Interaction] = {}
+
+
+async def _finish_crypto_payment(invoice: dict, amount: int, token: str, tx: str) -> None:
+    expires = await grant_sub(invoice["user_id"], SUB_PERIOD_DAYS, "Crypto", tx=tx)
+    log.info("Crypto sub paid by %s (%s %s, %s)", invoice["user_id"], _format_token_amount(amount), token, tx)
+    await _dm_user(
+        invoice["user_id"],
+        f"✅ Payment received ({_format_token_amount(amount)} {token}). You're subscribed to **Veritas Sports** "
+        f"until <t:{int(expires.timestamp())}:F>.\nhttps://polygonscan.com/tx/{tx}",
+    )
+
+    card = _payment_cards.pop(invoice["id"], None)
+    if card is not None:
+        embed = discord.Embed(
+            title="Payment Received",
+            description=(
+                f"**{_format_token_amount(amount)} {token}** received.\n\n"
+                f"You're subscribed until <t:{int(expires.timestamp())}:F>.\n"
+                f"[View transaction](https://polygonscan.com/tx/{tx})"
+            ),
+            color=discord.Color(0x010101),
+        )
+        embed.set_footer(text=f"Payment ID: {invoice['id']}")
+        try:
+            await card.edit_original_response(embed=embed, view=None)
+        except Exception:
+            pass
+
+
+_TX_HASH_RE = re.compile(r"^0x[0-9a-fA-F]{64}$")
+
+
+async def claim_crypto_tx(user_id: int, tx_hash: str) -> str:
+    """Credit a payment by its tx hash, for when the amount didn't match exactly.
+
+    The transfer must be an accepted coin sent to that coin's address, at least
+    CRYPTO_MIN_CLAIM_CENTS, confirmed, sent after the user opened a payment
+    request, and not already used. Returns a message for the user.
+    """
+    tx_hash = tx_hash.strip()
+    if not _TX_HASH_RE.match(tx_hash):
+        return "❌ That doesn't look like a transaction ID. It starts with `0x` and is 66 characters long."
+    tx_lower = tx_hash.lower()
+
+    def used(subs: dict) -> bool:
+        return any((inv.get("tx") or "").lower() == tx_lower for inv in subs.get("invoices", {}).values())
+
+    subs = get_subs()
+    if used(subs):
+        return "❌ That transaction has already been used for a subscription."
+    if not any(inv["user_id"] == str(user_id) and inv["status"] == "open" for inv in subs.get("invoices", {}).values()):
+        return "❌ Start a payment from `/subscribe` first, then send the transaction ID."
+
+    loop = asyncio.get_running_loop()
+
+    def rpc(method: str, params: list) -> dict:
+        return _rpc_post({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+
+    receipt = (await loop.run_in_executor(None, rpc, "eth_getTransactionReceipt", [tx_hash])).get("result")
+    if not receipt:
+        return "⏳ That transaction isn't on Polygon yet. Wait a minute and try again, and check it was sent on **Polygon**."
+    if receipt.get("status") != "0x1":
+        return "❌ That transaction failed on-chain, so no payment went through."
+
+    latest_hex = (await loop.run_in_executor(None, rpc, "eth_blockNumber", [])).get("result")
+    if not latest_hex or int(latest_hex, 16) - int(receipt["blockNumber"], 16) < CRYPTO_CONFIRMATIONS:
+        return "⏳ That payment is still confirming. Try again in a minute."
+
+    transfer = None
+    for entry in receipt.get("logs", []):
+        topics = entry.get("topics") or []
+        token = CRYPTO_TOKENS.get((entry.get("address") or "").lower())
+        if not token or len(topics) < 3 or topics[0].lower() != ERC20_TRANSFER_TOPIC:
+            continue
+        if "0x" + topics[2][-40:].lower() == CRYPTO_RECEIVE_ADDRESSES[token].lower():
+            transfer = (entry, token, int(entry["data"], 16))
+            break
+    if transfer is None:
+        return (
+            "❌ That transaction didn't send "
+            f"{CRYPTO_TOKENS_LABEL} to the Veritas address for that coin on Polygon."
+        )
+    entry, token, amount = transfer
+    if _cents(amount) < CRYPTO_MIN_CLAIM_CENTS:
+        return (
+            f"❌ That payment was {_format_token_amount(amount)} {token}, below the "
+            f"{CRYPTO_MIN_CLAIM_CENTS / 100:.2f} minimum. An admin can help with the difference."
+        )
+
+    block = (await loop.run_in_executor(None, rpc, "eth_getBlockByNumber", [receipt["blockNumber"], False])).get("result")
+    if not block:
+        return "⏳ Couldn't check that payment right now. Try again in a minute."
+    sent_at = datetime.datetime.fromtimestamp(int(block["timestamp"], 16), datetime.timezone.utc)
+
+    # Re-read: the scanner may have handled this tx while we were checking it.
+    subs = get_subs()
+    if used(subs):
+        return "❌ That transaction has already been used for a subscription."
+    # Only a request opened before the payment can claim it, so a payment
+    # someone else made earlier can't be taken.
+    skew = datetime.timedelta(minutes=5)
+    candidates = [
+        inv for inv in subs.get("invoices", {}).values()
+        if inv["user_id"] == str(user_id) and inv["status"] == "open"
+        and _parse_utc(inv["created_at"]) - skew <= sent_at
+    ]
+    if not candidates:
+        return "❌ That payment was sent before you started this payment request, so it can't be claimed here."
+    invoice = next((inv for inv in candidates if inv.get("token") == token), candidates[0])
+
+    invoice.update(status="paid", tx=tx_hash, token=token, paid_units=amount,
+                   paid_at=_utcnow().isoformat(), claimed=True)
+    seen = subs.setdefault("seen_tx", [])
+    seen.extend(f"{tx_hash}:{int(e['logIndex'], 16)}" for e in receipt.get("logs", []))
+    del seen[:-500]
+    subs["unmatched"] = [u for u in subs.get("unmatched", []) if u["tx"].lower() != tx_lower]
+    save_subs(subs)
+
+    await _finish_crypto_payment(invoice, amount, token, tx_hash)
+    return f"✅ Payment of {_format_token_amount(amount)} {token} confirmed. Check your DMs."
+
+
+@tasks.loop(seconds=30)
+async def crypto_payment_loop() -> None:
+    # An uncaught error would stop the loop for good, so log and try next tick.
+    try:
+        await _scan_crypto_payments()
+    except Exception as exc:
+        log.error("Crypto payment scan failed: %s", exc)
+
+
+async def _scan_crypto_payments() -> None:
+    """Scan Polygon for token transfers into the receive address while anyone has
+    an open payment request. Resumes from the last scanned block after a restart."""
+    if not crypto_ready():
+        return
+    subs = get_subs()
+    pruned = _prune_invoices(subs)
+    if not any(inv["status"] == "open" for inv in subs.get("invoices", {}).values()):
+        if "last_block" in subs or pruned:
+            subs.pop("last_block", None)
+            save_subs(subs)
+        return
+    if pruned:
+        save_subs(subs)
+
+    loop = asyncio.get_running_loop()
+    try:
+        block_resp = await loop.run_in_executor(
+            None, lambda: _rpc_post({"jsonrpc": "2.0", "id": 1, "method": "eth_blockNumber", "params": []})
+        )
+        latest = int(block_resp["result"], 16) - CRYPTO_CONFIRMATIONS
+    except Exception as exc:
+        log.debug("Crypto scan: block number failed: %s", exc)
+        return
+
+    last = subs.get("last_block")
+   
+    start = latest - 300 if last is None else last + 1
+    start = max(start, latest - 43_200) 
+
+    for _ in range(10):
+        if start > latest:
+            break
+        end = min(start + CRYPTO_MAX_BLOCK_SPAN - 1, latest)
+        log_filter = {
+            "fromBlock": hex(start),
+            "toBlock": hex(end),
+            "address": list(CRYPTO_TOKENS),
+            "topics": [
+                ERC20_TRANSFER_TOPIC, None,
+                [_topic_address(a) for a in dict.fromkeys(CRYPTO_RECEIVE_ADDRESSES.values())],
+            ],
+        }
+        logs_resp = await loop.run_in_executor(
+            None, lambda f=log_filter: _rpc_post({"jsonrpc": "2.0", "id": 2, "method": "eth_getLogs", "params": [f]})
+        )
+        if "result" not in logs_resp:
+            log.warning("Crypto scan: getLogs failed for %s-%s: %s", start, end, logs_resp.get("error"))
+            return  
+        for event in logs_resp["result"]:
+            try:
+                await _apply_crypto_deposit(event)
+            except Exception as exc:
+                log.error("Crypto deposit handling failed for %s: %s", event.get("transactionHash"), exc)
+
+        subs = get_subs()
+        subs["last_block"] = end
+        save_subs(subs)
+        start = end + 1
+
+
+@tasks.loop(minutes=10)
+async def sub_expiry_loop() -> None:
+    try:
+        await _expire_subs()
+    except Exception as exc:
+        log.error("Sub expiry check failed: %s", exc)
+
+
+async def _expire_subs() -> None:
+    """Remind people a few days before a crypto/manual sub ends, then take the role."""
+    subs = get_subs()
+    now = _utcnow()
+    to_remind, to_expire = [], []
+    for uid, m in subs.get("members", {}).items():
+        if not m.get("active"):
+            continue
+        expires = _parse_utc(m["expires_at"])
+        if expires <= now:
+            m["active"] = False
+            to_expire.append(uid)
+        elif not m.get("reminded") and expires - now <= datetime.timedelta(days=SUB_REMIND_DAYS):
+            m["reminded"] = True
+            to_remind.append((uid, expires))
+    if not (to_remind or to_expire):
+        return
+    # Save before any awaits so a payment landing meanwhile isn't overwritten.
+    save_subs(subs)
+
+    for uid, expires in to_remind:
+        await _dm_user(
+            uid,
+            f"⏰ Your **Veritas Sports** subscription ends <t:{int(expires.timestamp())}:R>. "
+            "Run `/subscribe` in the server to renew. Paying early adds 30 days on top.",
+        )
+    for uid in to_expire:
+        try:
+            await bot.http.remove_role(VERITAS_GUILD_ID, int(uid), SUB_ROLE_ID, reason="Subscription expired")
+        except Exception as exc:
+            log.error("Could not remove sub role from %s: %s", uid, exc)
+        await _dm_user(uid, "Your **Veritas Sports** subscription has ended. Run `/subscribe` in the server to renew.")
+
+
+def crypto_subscribers() -> list[dict]:
+    """Active crypto/manual subs, in the same shape as fetch_whop_subscribers()."""
+    now = _utcnow()
+    return [
+        {
+            "discord_id": uid,
+            "username": m.get("username"),
+            "method": m["method"],
+            "since": m["since"],
+            "status": "active",
+            "expires": m["expires_at"],
+        }
+        for uid, m in get_subs().get("members", {}).items()
+        if m.get("active") and _parse_utc(m["expires_at"]) > now
+    ]
+
+
+async def load_all_subs() -> tuple[list[dict], str | None]:
+    """Whop + crypto/manual subs, oldest first, and a note if Whop was left out."""
+    subs = crypto_subscribers()
+    note = None
+    if not WHOP_API_KEY:
+        note = "⚠️ Whop isn't connected (`WHOP_API_KEY` missing), so only crypto/manual subs are shown."
+    else:
+        try:
+            subs = list(await fetch_whop_subscribers()) + subs
+        except Exception as exc:
+            log.error("Whop fetch failed: %s", exc)
+            note = "⚠️ Couldn't reach Whop, so only crypto/manual subs are shown."
+    subs.sort(key=lambda s: _parse_utc(s["since"]) if s["since"] else _utcnow())
+    return subs, note
+
+
+class SubscribeView(ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+        self.add_item(ui.Button(label="Pay with Card (Whop)", style=discord.ButtonStyle.link, url=VERITAS_WHOP_URL))
+        for token in CRYPTO_RECEIVE_ADDRESSES:
+            btn = ui.Button(label=f"Pay with {token} (Polygon)", style=discord.ButtonStyle.secondary)
+            btn.callback = lambda interaction, t=token: self.pay_crypto(interaction, t)
+            self.add_item(btn)
+
+    async def pay_crypto(self, interaction: discord.Interaction, token: str):
+        if not crypto_ready():
+            return await interaction.response.send_message("❌ Crypto payments aren't set up yet.", ephemeral=True)
+        invoice = get_or_create_crypto_invoice(interaction.user.id, token)
+        if invoice is None:
+            return await interaction.response.send_message(
+                "❌ Too many crypto payments are in progress right now. Try again in a few minutes.", ephemeral=True
+            )
+
+        await interaction.response.send_message(
+            embed=build_payment_card(invoice, token), view=PaymentCardView(token), ephemeral=True
+        )
+        _payment_cards[invoice["id"]] = interaction
+
+
+def build_payment_card(invoice: dict, token: str) -> discord.Embed:
+    """The payment screen: amount, network and address."""
+    address = CRYPTO_RECEIVE_ADDRESSES[token]
+    amount = _format_token_amount(invoice["amount_units"])
+    deadline = int(_parse_utc(invoice["expires_at"]).timestamp())
+    embed = discord.Embed(
+        title="Complete Payment",
+        description=(
+            f"Invoice expires <t:{deadline}:R>\n\n"
+            f"**SEND EXACTLY**\n"
+            f"# {amount} {token}\n"
+            f"≈ ${amount} USD · Network: **Polygon**\n\n"
+            f"**TO ADDRESS**\n"
+            f"```{address}```"
+        ),
+        color=discord.Color(0x010101),
+    )
+    embed.add_field(
+        name="Before you send",
+        value=(
+            f"Only send **{token}** on **Polygon**. Other coins or networks won't count and may be lost.\n"
+            "Sent a different amount, or an exchange took its fee out? Tap **I sent a different amount**."
+        ),
+        inline=False,
+    )
+    embed.set_footer(text=f"Payment ID: {invoice['id']} • Waiting for payment confirmation…")
+    return embed
+
+
+class TxClaimModal(ui.Modal, title="Confirm your payment"):
+    tx_hash = ui.TextInput(
+        label="Transaction ID (tx hash)",
+        placeholder="0x… (copy it from your wallet or exchange's withdrawal details)",
+        min_length=66,
+        max_length=66,
+    )
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            message = await claim_crypto_tx(interaction.user.id, self.tx_hash.value)
+        except Exception as exc:
+            log.error("Tx claim failed for %s: %s", interaction.user.id, exc)
+            message = "❌ Couldn't check that payment right now. Try again in a minute."
+        await interaction.followup.send(message, ephemeral=True)
+
+
+class PaymentCardView(ui.View):
+    def __init__(self, token: str):
+        super().__init__(timeout=None)
+        self.token = token
+
+    @ui.button(label="Copy address", style=discord.ButtonStyle.secondary)
+    async def copy_address(self, interaction: discord.Interaction, button: ui.Button):
+        # On its own line with nothing around it, so a long-press copies it cleanly on mobile.
+        await interaction.response.send_message(CRYPTO_RECEIVE_ADDRESSES[self.token], ephemeral=True)
+
+    @ui.button(label="I sent a different amount", style=discord.ButtonStyle.secondary)
+    async def claim(self, interaction: discord.Interaction, button: ui.Button):
+        await interaction.response.send_modal(TxClaimModal())
 
 
 @bot.tree.command(name="subscribe", description="Subscribe to Veritas Sports")
 @app_commands.guilds(discord.Object(VERITAS_GUILD_ID))
 async def subscribe(interaction: discord.Interaction):
+    description = (
+        f"**${SUB_PRICE_USD} for {SUB_PERIOD_DAYS} days.** Choose how you'd like to pay:\n\n"
+        "**Card (Whop):** after checkout, connect your Discord account on Whop so your sub is linked to you here.\n"
+        f"**Crypto:** about $40 in {CRYPTO_TOKENS_LABEL} on Polygon. Your role is added automatically once the payment lands."
+    )
+    current = active_crypto_sub(interaction.user.id)
+    if current:
+        description += (
+            f"\n\n✅ You're subscribed until <t:{int(_parse_utc(current['expires_at']).timestamp())}:D>. "
+            f"Paying with crypto again adds {SUB_PERIOD_DAYS} days."
+        )
     embed = discord.Embed(
         title="Subscribe to Veritas Sports",
-        description=(
-            "Click the button below to subscribe through Whop.\n\n"
-            "After checkout, **connect your Discord account on Whop** so your subscription is linked to you here."
-        ),
-        # Discord treats 0x000000 as "no colour" and draws grey, so use near-black.
+        description=description,
+       
         color=discord.Color(0x010101),
     )
-    view = ui.View()
-    view.add_item(ui.Button(label="Subscribe on Whop", style=discord.ButtonStyle.link, url=VERITAS_WHOP_URL))
-    await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+    await interaction.response.send_message(embed=embed, view=SubscribeView(), ephemeral=True)
+
+
+@bot.tree.command(name="grantsub", description="ADMIN ONLY: Give someone a subscription (e.g. a crypto payment that didn't match)")
+@app_commands.guilds(discord.Object(VERITAS_GUILD_ID))
+@app_commands.default_permissions(administrator=True)
+@app_commands.describe(user="Who to subscribe", days="How many days (default 30)", method="How they paid")
+@app_commands.choices(method=[Choice(name="Crypto", value="Crypto"), Choice(name="Manual", value="Manual")])
+@admin_or_superuser()
+async def grantsub(
+    interaction: discord.Interaction, user: discord.Member,
+    days: Range[int, 1, 365] = SUB_PERIOD_DAYS, method: Choice[str] = None,
+):
+    await interaction.response.defer(ephemeral=True)
+    expires = await grant_sub(user.id, days, method.value if method else "Manual")
+    await interaction.followup.send(
+        f"✅ {user.mention} is subscribed until <t:{int(expires.timestamp())}:F>.", ephemeral=True
+    )
+
+
+@bot.tree.command(name="revokesub", description="ADMIN ONLY: End someone's crypto/manual subscription now")
+@app_commands.guilds(discord.Object(VERITAS_GUILD_ID))
+@app_commands.default_permissions(administrator=True)
+@admin_or_superuser()
+async def revokesub(interaction: discord.Interaction, user: discord.Member):
+    await interaction.response.defer(ephemeral=True)
+    if await revoke_sub(user.id, f"Revoked by {interaction.user}"):
+        await interaction.followup.send(f"🔕 Ended {user.mention}'s subscription and removed the role.", ephemeral=True)
+    else:
+        await interaction.followup.send(
+            f"{user.mention} has no active crypto/manual sub. Whop subs are managed on Whop.", ephemeral=True
+        )
 
 
 @bot.tree.command(name="substats", description="ADMIN ONLY: How many subscribers there are, by method")
@@ -3496,9 +4109,7 @@ async def subscribe(interaction: discord.Interaction):
 @admin_or_superuser()
 async def substats(interaction: discord.Interaction):
     await interaction.response.defer(ephemeral=True)
-    subs = await _load_subs_or_reply(interaction)
-    if subs is None:
-        return
+    subs, note = await load_all_subs()
 
     by_method: dict[str, int] = {}
     for s in subs:
@@ -3506,7 +4117,7 @@ async def substats(interaction: discord.Interaction):
     trialing = sum(1 for s in subs if s["status"] == "trialing")
     unlinked = sum(1 for s in subs if not s["discord_id"])
 
-    embed = discord.Embed(title="📊 Subscriber Stats", color=discord.Color(0x010101))
+    embed = discord.Embed(title="📊 Subscriber Stats", description=note, color=discord.Color(0x010101))
     embed.add_field(name="Total Subscribers", value=f"**{len(subs)}**", inline=False)
     embed.add_field(
         name="By Method",
@@ -3517,7 +4128,20 @@ async def substats(interaction: discord.Interaction):
         embed.add_field(name="On Trial", value=str(trialing), inline=True)
     if unlinked:
         embed.add_field(name="No Discord Linked", value=str(unlinked), inline=True)
-    embed.set_footer(text="Live from Whop • refreshes every 5 minutes")
+
+  
+    unmatched = get_subs().get("unmatched", [])[-5:]
+    if unmatched:
+        embed.add_field(
+            name="⚠️ Unmatched Crypto Deposits",
+            value="\n".join(
+                f"[{_format_token_amount(u['amount_units'])} {u['token']}](https://polygonscan.com/tx/{u['tx']}) "
+                f"• {_whop_timestamp(u['seen_at'])}"
+                for u in reversed(unmatched)
+            ),
+            inline=False,
+        )
+    embed.set_footer(text="Whop refreshes every 5 minutes • crypto is live")
     await interaction.followup.send(embed=embed, ephemeral=True)
 
 
@@ -3538,7 +4162,8 @@ class SubMembersView(ui.View):
             if s["username"]:
                 who += f" ({s['username']})"
             trial = " • trial" if s["status"] == "trialing" else ""
-            lines.append(f"`{i}.` {who} • **{s['method']}** • {_whop_timestamp(s['since'])}{trial}")
+            until = f" • until {_whop_timestamp(s['expires'])}" if s.get("expires") else ""
+            lines.append(f"`{i}.` {who} • **{s['method']}** • {_whop_timestamp(s['since'])}{until}{trial}")
         embed = discord.Embed(
             title=f"👥 Subscribers ({len(self.subs)})",
             description="\n".join(lines) or "No subscribers yet.",
@@ -3566,11 +4191,9 @@ class SubMembersView(ui.View):
 @admin_or_superuser()
 async def submembers(interaction: discord.Interaction):
     await interaction.response.defer(ephemeral=True)
-    subs = await _load_subs_or_reply(interaction)
-    if subs is None:
-        return
+    subs, note = await load_all_subs()
     view = SubMembersView(subs)
-    await interaction.followup.send(embed=view.create_embed(), view=view, ephemeral=True)
+    await interaction.followup.send(content=note, embed=view.create_embed(), view=view, ephemeral=True)
 
 
 @bot.tree.command(name="help", description="View all available commands and how to use the bot")
@@ -3627,8 +4250,9 @@ async def help(interaction: discord.Interaction):
         embed.add_field(
             name="💳 Subscription",
             value=(
-                "⭐ **/subscribe**\nGet the link to subscribe to Veritas Sports.\n\n"
-                "📊 **/substats** · 👥 **/submembers**\nADMIN ONLY: subscriber count and who's subscribed."
+                "⭐ **/subscribe**\nSubscribe to Veritas Sports by card (Whop) or crypto.\n\n"
+                "📊 **/substats** · 👥 **/submembers**\nADMIN ONLY: subscriber count and who's subscribed.\n\n"
+                "🎟️ **/grantsub** · 🔕 **/revokesub**\nADMIN ONLY: add or end a crypto/manual sub by hand."
             ),
             inline=False,
         )

@@ -1,5 +1,6 @@
 import asyncio
 import datetime
+import hashlib
 import io
 import json
 import logging
@@ -169,6 +170,16 @@ PEDRO_CHANNEL_ID: int = int(os.getenv("PEDRO_CHANNEL_ID", "1547252135446708254")
 pedro_subscribers: set[int] = set()
 if PEDRO_WALLET:
     WALLET_NAMES.setdefault(PEDRO_WALLET.lower(), "pedro")
+
+# Veritas: the bot goes by this name and avatar on one server only, and sells
+# access there through Whop. /substats and /submembers read live from Whop.
+VERITAS_GUILD_ID: int = 1571624620539248761
+VERITAS_NAME = "Veritas"
+VERITAS_AVATAR_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "veritas.png")
+VERITAS_WHOP_URL = "https://whop.com/vespera-sports/subscription-to-vespera-sports/"
+WHOP_API_KEY: str = os.getenv("WHOP_API_KEY", "").strip()
+# Optional: only count memberships of this product (prod_...). Blank counts every product.
+WHOP_PRODUCT_ID: str = os.getenv("WHOP_PRODUCT_ID", "").strip()
 
 
 def _matching_wallet(wallets: list[str], wallet_lower: str) -> str | None:
@@ -2036,6 +2047,10 @@ class MyBot(commands.Bot):
             
             await self.tree.sync()
             log.info("Synced slash commands.")
+            try:
+                await self.tree.sync(guild=discord.Object(VERITAS_GUILD_ID))
+            except Exception as e:
+                log.error(f"Veritas command sync failed (is the bot in that server?): {e}")
         except Exception as e:
             log.error(f"Setup Hook Error: {e}")
 
@@ -2105,6 +2120,8 @@ class MyBot(commands.Bot):
                             await guild2.me.edit(banner=banner_data)
                             print(f"Successfully updated banner in {guild2.name}")
                         except Exception as e: print(f"Failed banner: {e}")
+
+        await apply_veritas_branding(self)
 
         seed_wallets = list(TRACKED_WALLETS) + GODMODE_WALLETS + [HADES_WALLET, PEDRO_WALLET]
         for wallet in seed_wallets:
@@ -3338,10 +3355,223 @@ async def edithistory(interaction: discord.Interaction, bet_id: str, new_pick: s
     await interaction.followup.send(embed=embed, ephemeral=True)
 
 
+async def apply_veritas_branding(client: commands.Bot) -> None:
+    """Rename the bot and swap its avatar, on the Veritas server only."""
+    guild = client.get_guild(VERITAS_GUILD_ID)
+    if guild is None or guild.me is None:
+        return
+
+    if guild.me.nick != VERITAS_NAME:
+        try:
+            await guild.me.edit(nick=VERITAS_NAME)
+            log.info("Set nickname to %s in %s", VERITAS_NAME, guild.name)
+        except Exception as exc:
+            log.error("Failed to set Veritas nickname: %s", exc)
+
+    try:
+        with open(VERITAS_AVATAR_PATH, "rb") as f:
+            avatar_data = f.read()
+    except OSError:
+        log.warning("Veritas avatar not found at %s; skipping avatar.", VERITAS_AVATAR_PATH)
+        return
+
+    # Avatar changes are rate limited, so only upload when the image changes.
+    digest = hashlib.sha256(avatar_data).hexdigest()
+    data = get_data()
+    branding = data.setdefault("__branding__", {})
+    if branding.get(str(VERITAS_GUILD_ID)) == digest:
+        return
+    try:
+        await guild.me.edit(avatar=avatar_data)
+        branding[str(VERITAS_GUILD_ID)] = digest
+        save_data(data)
+        log.info("Updated Veritas avatar in %s", guild.name)
+    except Exception as exc:
+        log.error("Failed to set Veritas avatar: %s", exc)
+
+
+# Statuses that count as a current subscriber. A membership set to cancel at
+# period end stays "active" until it lapses, so it still counts.
+WHOP_SUB_STATUSES = ("active", "trialing")
+WHOP_CACHE_SECONDS = 300
+_whop_cache: dict = {"at": 0.0, "subs": None}
+
+
+async def fetch_whop_subscribers(force: bool = False) -> list[dict]:
+    """Current Whop memberships as [{discord_id, username, method, since, status}].
+
+    discord_id is None for buyers who haven't linked Discord on Whop. Results are
+    cached briefly so paging through /submembers doesn't re-hit the API.
+    """
+    now = asyncio.get_running_loop().time()
+    if not force and _whop_cache["subs"] is not None and now - _whop_cache["at"] < WHOP_CACHE_SECONDS:
+        return _whop_cache["subs"]
+
+    headers = {"Authorization": f"Bearer {WHOP_API_KEY}"}
+    base_params: list[tuple[str, str]] = [("first", "100")]
+    base_params += [("statuses", s) for s in WHOP_SUB_STATUSES]
+    if WHOP_PRODUCT_ID:
+        base_params.append(("product_id", WHOP_PRODUCT_ID))
+
+    subs: list[dict] = []
+    cursor = None
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as session:
+        while True:
+            params = base_params + ([("after", cursor)] if cursor else [])
+            async with session.get("https://api.whop.com/api/v1/memberships", headers=headers, params=params) as resp:
+                if resp.status != 200:
+                    raise RuntimeError(f"Whop API returned {resp.status}: {(await resp.text())[:200]}")
+                body = await resp.json()
+
+            for m in body.get("data", []):
+                discord_acct = next(
+                    (a for a in m.get("external_accounts") or [] if a.get("platform") == "discord"), None
+                )
+                subs.append({
+                    "discord_id": discord_acct.get("external_id") if discord_acct else None,
+                    "username": discord_acct.get("username") if discord_acct else None,
+                    "method": "Whop",
+                    "since": m.get("created_at"),
+                    "status": m.get("status", "active"),
+                })
+
+            page = body.get("page_info") or {}
+            cursor = page.get("end_cursor")
+            if not page.get("has_next_page") or not cursor:
+                break
+
+    subs.sort(key=lambda s: s["since"] or "")
+    _whop_cache.update(at=now, subs=subs)
+    return subs
+
+
+def _whop_timestamp(iso: str | None) -> str:
+    """Render a Whop ISO timestamp as a Discord date, or '?' if missing."""
+    if not iso:
+        return "?"
+    try:
+        dt = datetime.datetime.fromisoformat(iso.replace("Z", "+00:00"))
+        return f"<t:{int(dt.timestamp())}:D>"
+    except ValueError:
+        return iso[:10]
+
+
+async def _load_subs_or_reply(interaction: discord.Interaction) -> list[dict] | None:
+    if not WHOP_API_KEY:
+        await interaction.followup.send("❌ Whop isn't connected yet: `WHOP_API_KEY` is missing from `.env`.", ephemeral=True)
+        return None
+    try:
+        return await fetch_whop_subscribers()
+    except Exception as exc:
+        log.error("Whop fetch failed: %s", exc)
+        await interaction.followup.send("❌ Couldn't reach Whop right now. Try again in a minute.", ephemeral=True)
+        return None
+
+
+@bot.tree.command(name="subscribe", description="Subscribe to Vespera Sports")
+@app_commands.guilds(discord.Object(VERITAS_GUILD_ID))
+async def subscribe(interaction: discord.Interaction):
+    embed = discord.Embed(
+        title="⭐ Subscribe to Vespera Sports",
+        description=(
+            "Click the button below to subscribe through Whop.\n\n"
+            "After checkout, **connect your Discord account on Whop** so your subscription is linked to you here."
+        ),
+        color=discord.Color.gold(),
+    )
+    view = ui.View()
+    view.add_item(ui.Button(label="Subscribe on Whop", style=discord.ButtonStyle.link, url=VERITAS_WHOP_URL))
+    await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+
+
+@bot.tree.command(name="substats", description="ADMIN ONLY: How many subscribers there are, by method")
+@app_commands.guilds(discord.Object(VERITAS_GUILD_ID))
+@app_commands.default_permissions(administrator=True)
+@admin_or_superuser()
+async def substats(interaction: discord.Interaction):
+    await interaction.response.defer(ephemeral=True)
+    subs = await _load_subs_or_reply(interaction)
+    if subs is None:
+        return
+
+    by_method: dict[str, int] = {}
+    for s in subs:
+        by_method[s["method"]] = by_method.get(s["method"], 0) + 1
+    trialing = sum(1 for s in subs if s["status"] == "trialing")
+    unlinked = sum(1 for s in subs if not s["discord_id"])
+
+    embed = discord.Embed(title="📊 Subscriber Stats", color=discord.Color.gold())
+    embed.add_field(name="Total Subscribers", value=f"**{len(subs)}**", inline=False)
+    embed.add_field(
+        name="By Method",
+        value="\n".join(f"**{m}:** {n}" for m, n in sorted(by_method.items())) or "None",
+        inline=False,
+    )
+    if trialing:
+        embed.add_field(name="On Trial", value=str(trialing), inline=True)
+    if unlinked:
+        embed.add_field(name="No Discord Linked", value=str(unlinked), inline=True)
+    embed.set_footer(text="Live from Whop • refreshes every 5 minutes")
+    await interaction.followup.send(embed=embed, ephemeral=True)
+
+
+class SubMembersView(ui.View):
+    PER_PAGE = 15
+
+    def __init__(self, subs: list[dict]):
+        super().__init__(timeout=180)
+        self.subs = subs
+        self.page = 0
+        self.pages = max(1, -(-len(subs) // self.PER_PAGE))
+
+    def create_embed(self) -> discord.Embed:
+        start = self.page * self.PER_PAGE
+        lines = []
+        for i, s in enumerate(self.subs[start:start + self.PER_PAGE], start=start + 1):
+            who = f"<@{s['discord_id']}>" if s["discord_id"] else "*No Discord linked*"
+            if s["username"]:
+                who += f" ({s['username']})"
+            trial = " • trial" if s["status"] == "trialing" else ""
+            lines.append(f"`{i}.` {who} • **{s['method']}** • {_whop_timestamp(s['since'])}{trial}")
+        embed = discord.Embed(
+            title=f"👥 Subscribers ({len(self.subs)})",
+            description="\n".join(lines) or "No subscribers yet.",
+            color=discord.Color.gold(),
+        )
+        embed.set_footer(text=f"Page {self.page + 1} of {self.pages} • oldest first")
+        return embed
+
+    @ui.button(label="⬅️ Prev", style=discord.ButtonStyle.gray)
+    async def prev_btn(self, interaction: discord.Interaction, button: ui.Button):
+        if self.page > 0:
+            self.page -= 1
+        await interaction.response.edit_message(embed=self.create_embed(), view=self)
+
+    @ui.button(label="Next ➡️", style=discord.ButtonStyle.gray)
+    async def next_btn(self, interaction: discord.Interaction, button: ui.Button):
+        if self.page < self.pages - 1:
+            self.page += 1
+        await interaction.response.edit_message(embed=self.create_embed(), view=self)
+
+
+@bot.tree.command(name="submembers", description="ADMIN ONLY: Everyone subscribed, how they subbed, and when")
+@app_commands.guilds(discord.Object(VERITAS_GUILD_ID))
+@app_commands.default_permissions(administrator=True)
+@admin_or_superuser()
+async def submembers(interaction: discord.Interaction):
+    await interaction.response.defer(ephemeral=True)
+    subs = await _load_subs_or_reply(interaction)
+    if subs is None:
+        return
+    view = SubMembersView(subs)
+    await interaction.followup.send(embed=view.create_embed(), view=view, ephemeral=True)
+
+
 @bot.tree.command(name="help", description="View all available commands and how to use the bot")
 async def help(interaction: discord.Interaction):
+    is_veritas = interaction.guild_id == VERITAS_GUILD_ID
     embed = discord.Embed(
-        title="🎲 Bet Tracker - Help Menu",
+        title=f"🎲 {VERITAS_NAME if is_veritas else 'Bet Tracker'} - Help Menu",
         description="Track your bets, climb the leaderboard, and analyze your ROI by sport.",
         color=discord.Color.red()
     )
@@ -3387,6 +3617,15 @@ async def help(interaction: discord.Interaction):
    
     embed.add_field(name="🚀 Core Commands", value=core_cmds, inline=False)
     embed.add_field(name="⚙️ Utility & Admin Commands", value=util_cmds, inline=False)
+    if is_veritas:
+        embed.add_field(
+            name="💳 Subscription",
+            value=(
+                "⭐ **/subscribe**\nGet the link to subscribe to Vespera Sports.\n\n"
+                "📊 **/substats** · 👥 **/submembers**\nADMIN ONLY: subscriber count and who's subscribed."
+            ),
+            inline=False,
+        )
 
     settle_guide = (
         "React to your **Bet Slip** to update the status:\n"

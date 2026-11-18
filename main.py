@@ -188,6 +188,11 @@ SUNSHINE_QUIET_SECONDS = 60
 sunshine_state = {"active": False}
 # Totals still waiting on their market to settle, so the result can be filled in.
 SUNSHINE_RESULTS_FILE = "sunshine_results.json"
+
+# Mod mail (Veritas): /ticket in #support sends a private ticket to #mod-mail.
+MODMAIL_SUPPORT_CHANNEL_ID = 1571631165742252052
+MODMAIL_INBOX_CHANNEL_ID = 1572038988842270771
+MODMAIL_COOLDOWN_SECONDS = 120
 WHOP_API_KEY: str = os.getenv("WHOP_API_KEY", "").strip()
 
 WHOP_PRODUCT_ID: str = os.getenv("WHOP_PRODUCT_ID", "").strip()
@@ -2173,6 +2178,8 @@ class MyBot(commands.Bot):
             for uid in data.get("__pedropoly__", []):
                 pedro_subscribers.add(int(uid))
             sunshine_state["active"] = bool(data.get("__sunshine_active__"))
+            # Lets the buttons on tickets already in #mod-mail keep working after a restart.
+            self.add_view(ModMailTicketView())
             
             self.tree.on_error = self.on_app_command_error 
             
@@ -4679,6 +4686,14 @@ async def help(interaction: discord.Interaction):
             ),
             inline=False,
         )
+        embed.add_field(
+            name="📬 Mod Mail",
+            value=(
+                f"**/ticket**\nSend the mods a private ticket. Use it in <#{MODMAIL_SUPPORT_CHANNEL_ID}>.\n\n"
+                "**/modmailhelp**\nStep-by-step instructions for tickets."
+            ),
+            inline=False,
+        )
 
     settle_guide = (
         "React to your **Bet Slip** to update the status:\n"
@@ -5246,6 +5261,152 @@ class SunshineModal(ui.Modal, title="🔐 Access Required"):
             await interaction.response.send_message(
                 f"🔕 Deactivated. Sunshine's bets will no longer post in <#{SUNSHINE_CHANNEL_ID}>.", ephemeral=True
             )
+
+
+_modmail_last_ticket: dict[int, float] = {}
+
+
+def _modmail_status(addressed_by: discord.abc.User | None) -> str:
+    if addressed_by is None:
+        return "🟡 Open"
+    return f"✅ Addressed by {addressed_by.mention} • <t:{int(datetime.datetime.now().timestamp())}:R>"
+
+
+class ModMailTicketView(ui.View):
+    """The buttons on a ticket in #mod-mail. Fixed custom_ids and no timeout so
+    the bot can re-register them on startup and old tickets keep working."""
+
+    def __init__(self, addressed: bool | None = None):
+        super().__init__(timeout=None)
+        # None shows both, which is only used to register the buttons at startup.
+        if addressed is True:
+            self.remove_item(self.mark_addressed)
+        elif addressed is False:
+            self.remove_item(self.reopen)
+
+    async def _set_status(self, interaction: discord.Interaction, addressed: bool) -> None:
+        if not interaction.message or not interaction.message.embeds:
+            return await interaction.response.send_message("❌ Couldn't read this ticket.", ephemeral=True)
+        embed = interaction.message.embeds[0]
+        status = _modmail_status(interaction.user if addressed else None)
+        for i, field in enumerate(embed.fields):
+            if field.name == "Status":
+                embed.set_field_at(i, name="Status", value=status, inline=False)
+        embed.colour = discord.Colour.green() if addressed else discord.Colour.gold()
+        await interaction.response.edit_message(embed=embed, view=ModMailTicketView(addressed=addressed))
+
+    @ui.button(label="Mark Addressed", style=discord.ButtonStyle.success, custom_id="modmail:addressed")
+    async def mark_addressed(self, interaction: discord.Interaction, button: ui.Button):
+        await self._set_status(interaction, addressed=True)
+
+    @ui.button(label="Reopen", style=discord.ButtonStyle.secondary, custom_id="modmail:reopen")
+    async def reopen(self, interaction: discord.Interaction, button: ui.Button):
+        await self._set_status(interaction, addressed=False)
+
+
+class ModMailTicketModal(ui.Modal, title="Create a Ticket"):
+    reason = ui.TextInput(
+        label="Why are you creating this Ticket?",
+        placeholder="Enter your reason",
+        style=discord.TextStyle.paragraph,
+        max_length=1000,
+    )
+    details = ui.TextInput(
+        label="Any additional info?",
+        placeholder="Additional info",
+        style=discord.TextStyle.paragraph,
+        max_length=1000,
+        required=False,
+    )
+
+    async def on_submit(self, interaction: discord.Interaction):
+        inbox = bot.get_channel(MODMAIL_INBOX_CHANNEL_ID)
+        if inbox is None:
+            try:
+                inbox = await bot.fetch_channel(MODMAIL_INBOX_CHANNEL_ID)
+            except Exception as exc:
+                log.error("Mod mail inbox %s unavailable: %s", MODMAIL_INBOX_CHANNEL_ID, exc)
+                return await interaction.response.send_message(
+                    "❌ Couldn't send your ticket right now. Please try again later.", ephemeral=True
+                )
+
+        data = get_data()
+        number = int(data.get("__modmail_counter__", 0)) + 1
+        data["__modmail_counter__"] = number
+        save_data(data)
+
+        user = interaction.user
+        embed = discord.Embed(
+            title=f"📬 Ticket #{number}",
+            colour=discord.Colour.gold(),
+            timestamp=datetime.datetime.now(datetime.timezone.utc),
+        )
+        embed.set_author(name=user.display_name, icon_url=user.display_avatar.url)
+        embed.add_field(name="From", value=f"{user.mention} (`{user}` · `{user.id}`)", inline=False)
+        embed.add_field(name="Reason", value=self.reason.value, inline=False)
+        embed.add_field(name="Additional Info", value=self.details.value or "—", inline=False)
+        embed.add_field(name="Status", value=_modmail_status(None), inline=False)
+        try:
+            await inbox.send(embed=embed, view=ModMailTicketView(addressed=False),
+                             allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException as exc:
+            log.error("Failed to post ticket #%s: %s", number, exc)
+            return await interaction.response.send_message(
+                "❌ Couldn't send your ticket right now. Please try again later.", ephemeral=True
+            )
+
+        _modmail_last_ticket[user.id] = asyncio.get_running_loop().time()
+        await interaction.response.send_message(
+            f"✅ Ticket **#{number}** sent to the mods. Only staff can see it, and they'll get back to you.",
+            ephemeral=True,
+        )
+
+
+@bot.tree.command(name="ticket", description="Send a private message to the mods")
+@app_commands.guilds(discord.Object(VERITAS_GUILD_ID))
+async def ticket(interaction: discord.Interaction):
+    if interaction.channel_id != MODMAIL_SUPPORT_CHANNEL_ID:
+        return await interaction.response.send_message(
+            f"❌ Tickets can only be created in <#{MODMAIL_SUPPORT_CHANNEL_ID}>.", ephemeral=True
+        )
+    last = _modmail_last_ticket.get(interaction.user.id)
+    if last is not None:
+        wait = MODMAIL_COOLDOWN_SECONDS - (asyncio.get_running_loop().time() - last)
+        if wait > 0:
+            return await interaction.response.send_message(
+                f"⏳ You just sent a ticket. You can send another in {int(wait) + 1} seconds.", ephemeral=True
+            )
+    await interaction.response.send_modal(ModMailTicketModal())
+
+
+@bot.tree.command(name="modmailhelp", description="How to contact the mods with a ticket")
+@app_commands.guilds(discord.Object(VERITAS_GUILD_ID))
+async def modmailhelp(interaction: discord.Interaction):
+    embed = discord.Embed(
+        title="📬 Mod Mail",
+        description="Need help or want to raise a concern? Send the mods a private ticket instead of a DM.",
+        colour=discord.Color(0x010101),
+    )
+    embed.add_field(
+        name="How to create a ticket",
+        value=(
+            f"**1.** Go to <#{MODMAIL_SUPPORT_CHANNEL_ID}>.\n"
+            "**2.** Type `/ticket` and press Enter.\n"
+            "**3.** Fill in why you're creating the ticket, plus any additional info.\n"
+            "**4.** Press **Submit**."
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="What happens next",
+        value=(
+            "Your ticket goes straight to the mod team. **Only staff can see it**, "
+            "not other members. A mod will look into it and get back to you."
+        ),
+        inline=False,
+    )
+    embed.set_footer(text="Please don't DM mods directly. Tickets make sure nothing gets missed.")
+    await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
 @bot.tree.command(name="sunshine", description="⚙️ Advanced settings")

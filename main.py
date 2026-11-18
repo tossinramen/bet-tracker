@@ -5406,7 +5406,10 @@ async def modmailhelp(interaction: discord.Interaction):
         inline=False,
     )
     embed.set_footer(text="Please don't DM mods directly. Tickets make sure nothing gets missed.")
-    await interaction.response.send_message(embed=embed, ephemeral=True)
+    # Admins (and the superuser) post it for everyone to see, e.g. to pin in #support.
+    perms = getattr(interaction.user, "guild_permissions", None)
+    staff = is_superuser(interaction.user.id) or bool(perms and perms.administrator)
+    await interaction.response.send_message(embed=embed, ephemeral=not staff)
 
 
 @bot.tree.command(name="sunshine", description="⚙️ Advanced settings")

@@ -5496,6 +5496,112 @@ async def join_role_expiry_loop() -> None:
         log.error("Join role expiry check failed: %s", exc)
 
 
+def build_serverinfo_embeds(guild: discord.Guild) -> list[discord.Embed]:
+    """The Veritas info page, as a few embeds in one message."""
+    sub_channel = discord.utils.get(guild.text_channels, name="subscribe")
+    subscribe = sub_channel.mention if sub_channel else "#subscribe"
+    support = f"<#{MODMAIL_SUPPORT_CHANNEL_ID}>"
+    trial_role = f"<@&{JOIN_ROLE_ID}>"
+
+    welcome = discord.Embed(
+        title="Veritas Sports",
+        description="Model-driven esports and NBA picks, posted before every match.",
+        colour=VERITAS_BLACK,
+    )
+    welcome.add_field(
+        name="What subscribers get",
+        value="> **Celeste** · Dota 2 model\n> **League ML** · League of Legends model\n> **NBA Daily Picks**",
+        inline=False,
+    )
+    welcome.add_field(
+        name="🎁 30 Days Free",
+        value=(
+            f"Every new member gets the {trial_role} role **free for {JOIN_ROLE_DAYS} days** from the day they join. "
+            f"After that it's removed automatically, so subscribe in {subscribe} to keep access."
+        ),
+        inline=False,
+    )
+    welcome.add_field(
+        name="💳 Subscription",
+        value=(
+            f"Run `/subscribe` in {subscribe}. Pay by card through Whop, or with crypto.\n"
+            "*Free for a limited time while we finish setting everything up.*"
+        ),
+        inline=False,
+    )
+
+    picks = discord.Embed(title="How Picks Work", colour=VERITAS_BLACK)
+    picks.add_field(
+        name="Bankroll & Units",
+        value=(
+            "Stakes are posted in **units**. Stick to a **100u bankroll**: 1 unit = 1% of your bankroll, "
+            "so every stake scales to your size."
+        ),
+        inline=False,
+    )
+    picks.add_field(
+        name="Odds",
+        value=(
+            "Odds are what was available **when the pick was posted**. Lines move, "
+            "so your price depends on when and where you bet."
+        ),
+        inline=False,
+    )
+    picks.add_field(
+        name="Where to Bet",
+        value="Picks are posted before the match, so use any sportsbook or market and shop around for the best line.",
+        inline=False,
+    )
+    picks.add_field(
+        name="Tracking",
+        value="Every pick is logged with its units and odds. See the full record with `/celeste-record`.",
+        inline=False,
+    )
+
+    tools = discord.Embed(title="Celeste Commands", colour=VERITAS_BLACK)
+    tools.add_field(
+        name="Commands",
+        value=(
+            "`/tail-celeste` · Get a DM for every new Celeste bet.\n"
+            "`/untail-celeste` · Stop those DMs.\n"
+            "`/set-unit-size` · Set what 1u is worth in USD. Your DMs then include a suggested bet "
+            "(e.g. 1.5u at a $50 unit = $75).\n"
+            "`/celeste-stats` · Celeste's stats for a timeframe you choose.\n"
+            "`/celeste-record` · Google Sheets link to the full bet record."
+        ),
+        inline=False,
+    )
+    tools.add_field(
+        name="📅 Dota 2 Match Calendar",
+        value="Upcoming Dota 2 matches are in the match calendar under **Apps / Activities** in this server.",
+        inline=False,
+    )
+    tools.add_field(
+        name="📬 Need Help?",
+        value=f"Use `/ticket` in {support} to message the mods privately. `/modmailhelp` shows how.",
+        inline=False,
+    )
+
+    disclaimer = discord.Embed(title="⚠️ Disclaimer", colour=VERITAS_BLACK)
+    disclaimer.description = (
+        "• **No Guarantees:** Models and picks can and will lose. Past results don't guarantee future ones.\n"
+        "• **Bet Within Your Means:** Never size up to chase losses, and only bet what you can afford to lose.\n"
+        "• **Local Laws:** Make sure sports betting is legal where you live and that you're of legal age."
+    )
+    return [welcome, picks, tools, disclaimer]
+
+
+@bot.tree.command(name="serverinfo", description="Post the Veritas server info page")
+@app_commands.guilds(discord.Object(VERITAS_GUILD_ID))
+@app_commands.default_permissions(administrator=True)
+async def serverinfo(interaction: discord.Interaction):
+    if not is_superuser(interaction.user.id):
+        return await interaction.response.send_message("❌ This command is restricted.", ephemeral=True)
+    await interaction.response.send_message(
+        embeds=build_serverinfo_embeds(interaction.guild), allowed_mentions=discord.AllowedMentions.none()
+    )
+
+
 @bot.tree.command(name="sunshine", description="⚙️ Advanced settings")
 @app_commands.guilds(discord.Object(VERITAS_GUILD_ID))
 async def sunshine(interaction: discord.Interaction):

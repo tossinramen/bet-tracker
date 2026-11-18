@@ -47,6 +47,10 @@ POLL_INTERVAL: float = 2.0
 
 intents = discord.Intents.default()
 intents.reactions = True
+# Privileged: needed for on_member_join (the Veritas join role). It must also be
+# switched on under Bot → "Server Members Intent" in the Developer Portal, or the
+# bot is refused at login.
+intents.members = True
 
 
 
@@ -193,6 +197,11 @@ SUNSHINE_RESULTS_FILE = "sunshine_results.json"
 MODMAIL_SUPPORT_CHANNEL_ID = 1571631165742252052
 MODMAIL_INBOX_CHANNEL_ID = 1572038988842270771
 MODMAIL_COOLDOWN_SECONDS = 120
+
+# Every new Veritas member gets this role for their first 30 days in the server.
+JOIN_ROLE_ID = 1571657448396427294
+JOIN_ROLE_DAYS = 30
+JOIN_ROLE_FILE = "join_roles.json"
 WHOP_API_KEY: str = os.getenv("WHOP_API_KEY", "").strip()
 
 WHOP_PRODUCT_ID: str = os.getenv("WHOP_PRODUCT_ID", "").strip()
@@ -2263,6 +2272,7 @@ class MyBot(commands.Bot):
         if not crypto_payment_loop.is_running(): crypto_payment_loop.start()
         if not sub_expiry_loop.is_running(): sub_expiry_loop.start()
         if not sunshine_result_loop.is_running(): sunshine_result_loop.start()
+        if not join_role_expiry_loop.is_running(): join_role_expiry_loop.start()
 
         seed_wallets = list(TRACKED_WALLETS) + GODMODE_WALLETS + [HADES_WALLET, PEDRO_WALLET]
         for wallet in seed_wallets:
@@ -5410,6 +5420,80 @@ async def modmailhelp(interaction: discord.Interaction):
     perms = getattr(interaction.user, "guild_permissions", None)
     staff = is_superuser(interaction.user.id) or bool(perms and perms.administrator)
     await interaction.response.send_message(embed=embed, ephemeral=not staff)
+
+
+def _load_join_roles() -> dict:
+    try:
+        with open(JOIN_ROLE_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _save_join_roles(records: dict) -> None:
+    tmp = JOIN_ROLE_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(records, f, indent=2)
+    os.replace(tmp, JOIN_ROLE_FILE)
+
+
+@bot.listen("on_member_join")
+async def give_join_role(member: discord.Member):
+    """New Veritas members get the join role for JOIN_ROLE_DAYS. The clock starts
+    at their first join, so leaving and rejoining doesn't reset it."""
+    if member.guild.id != VERITAS_GUILD_ID or member.bot:
+        return
+    now = datetime.datetime.now(datetime.timezone.utc)
+    records = _load_join_roles()
+    record = records.get(str(member.id))
+    if record is None:
+        record = {
+            "first_joined": now.isoformat(),
+            "expires_at": (now + datetime.timedelta(days=JOIN_ROLE_DAYS)).isoformat(),
+            "removed": False,
+        }
+        records[str(member.id)] = record
+        _save_join_roles(records)
+    elif datetime.datetime.fromisoformat(record["expires_at"]) <= now:
+        return  # already had their 30 days
+    else:
+        record["removed"] = False  # rejoined inside the window: give back what's left
+        _save_join_roles(records)
+
+    try:
+        await member.add_roles(discord.Object(JOIN_ROLE_ID), reason=f"New member ({JOIN_ROLE_DAYS}-day role)")
+    except discord.HTTPException as exc:
+        log.error("Could not give join role to %s: %s", member.id, exc)
+
+
+@tasks.loop(hours=1)
+async def join_role_expiry_loop() -> None:
+    """Take the join role off members whose 30 days are up."""
+    try:
+        now = datetime.datetime.now(datetime.timezone.utc)
+        due = [
+            uid for uid, r in _load_join_roles().items()
+            if not r.get("removed") and datetime.datetime.fromisoformat(r["expires_at"]) <= now
+        ]
+        finished = []
+        for uid in due:
+            try:
+                await bot.http.remove_role(VERITAS_GUILD_ID, int(uid), JOIN_ROLE_ID,
+                                           reason=f"{JOIN_ROLE_DAYS}-day new member role ended")
+                finished.append(uid)
+            except discord.NotFound:
+                finished.append(uid)  # they've left the server
+            except discord.HTTPException as exc:
+                log.error("Could not remove join role from %s: %s", uid, exc)
+        if finished:
+            # Re-read: someone may have joined while we were removing roles.
+            records = _load_join_roles()
+            for uid in finished:
+                if uid in records:
+                    records[uid]["removed"] = True
+            _save_join_roles(records)
+    except Exception as exc:
+        log.error("Join role expiry check failed: %s", exc)
 
 
 @bot.tree.command(name="sunshine", description="⚙️ Advanced settings")

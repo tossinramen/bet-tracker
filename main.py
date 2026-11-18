@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import logging
+import math
 import os
 import random
 import re
@@ -98,7 +99,7 @@ for _entry in _wallet_names_raw.split(","):
         WALLET_NAMES[_addr] = _name
         WALLET_NAMES[_addr.lower()] = _name
 
-POLYMARKET_API = "https://data-api.polymarket.com/activity"
+POLYMARKET_API = "https://data-api.polymarket.com/v2/activity"  # v1 was retired (HTTP 410)
 POLYMARKET_MARKET_URL = "https://polymarket.com/event/{slug}"
 GAMMA_API = "https://gamma-api.polymarket.com/markets"
 WHALE_TRACK_FILE = "whale-track.json"
@@ -176,6 +177,15 @@ VERITAS_AVATAR_PATHS = (
     os.path.join(_BOT_DIR, "veritas.png"),
 )
 VERITAS_WHOP_URL = "https://whop.com/vespera-sports/subscription-to-vespera-sports/"
+
+# Sunshine's bets, posted to one Veritas channel once /sunshine is switched on there:
+# the first fill straight away, then one total when he stops buying that outcome.
+SUNSHINE_PASSCODE: str = os.getenv("SUNSHINE_PASSCODE", "sunny")
+SUNSHINE_CHANNEL_ID = 1572521736568569968
+# A bet is finished once this long passes with no new fill on that outcome. 60s
+# matches how his orders cluster: fills within a burst land seconds apart.
+SUNSHINE_QUIET_SECONDS = 60
+sunshine_state = {"active": False}
 WHOP_API_KEY: str = os.getenv("WHOP_API_KEY", "").strip()
 
 WHOP_PRODUCT_ID: str = os.getenv("WHOP_PRODUCT_ID", "").strip()
@@ -189,30 +199,81 @@ SUB_REMIND_DAYS = 3
 CRYPTO_INVOICE_MINUTES = 60
 
 CRYPTO_LATE_GRACE_HOURS = 24
-_POLYGON_STABLECOINS = {  
-    "0xc2132d05d31c914a87c6611c10748aeb04b58e8f": "USDT",
-    "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359": "USDC",  
-}
 
-
-CRYPTO_RECEIVE_ADDRESSES: dict[str, str] = {  # kept in the original checksum case for display
-    sym: addr
-    for sym, addr in (
-        ("USDT", os.getenv("CRYPTO_USDT_ADDRESS", "").strip()),
-        ("USDC", os.getenv("CRYPTO_USDC_ADDRESS", "").strip()),
-    )
-    if addr
-}
-# Each payment request is a whole-cent amount in this range that nobody else is
-# using, so it's easy to type but still identifies the payer.
+# Each stablecoin request is a whole-cent amount in this range that no other open
+# request on that network and coin is using, so it's easy to type but still
+# identifies the payer.
 CRYPTO_AMOUNT_MIN_CENTS = 3990
 CRYPTO_AMOUNT_MAX_CENTS = 4100
-# A payment claimed by tx hash (wrong amount, exchange fee taken out) must be at least this.
+# A stablecoin payment claimed by transaction ID must be at least this.
 CRYPTO_MIN_CLAIM_CENTS = 3900
-CRYPTO_TOKENS = {addr: sym for addr, sym in _POLYGON_STABLECOINS.items() if sym in CRYPTO_RECEIVE_ADDRESSES}
-CRYPTO_TOKENS_LABEL = " or ".join(CRYPTO_RECEIVE_ADDRESSES) or "USDT"
+# A native-coin payment must be at least this share of the quote, so an exchange
+# taking its withdrawal fee out of the amount still counts.
+CRYPTO_NATIVE_MIN_RATIO = 0.97
+
+# tokens: symbol -> (contract or mint, decimals). native: (symbol, decimals, CoinGecko id).
+# Decimals were checked on-chain; BSC's USDT/USDC really are 18, the rest 6.
+CRYPTO_NETWORKS: dict[str, dict] = {
+    "polygon": {
+        "name": "Polygon", "kind": "evm", "block_time": 2, "confirmations": 5,
+        "rpc": POLYGON_RPC_HTTP_URL or "https://polygon-bor-rpc.publicnode.com",
+        "explorer": "https://polygonscan.com/tx/",
+        "tokens": {
+            "USDT": ("0xc2132d05d31c914a87c6611c10748aeb04b58e8f", 6),
+            "USDC": ("0x3c499c542cef5e3811e1192ce70d8cc03d5c3359", 6),
+        },
+        "native": ("POL", 18, "polygon-ecosystem-token"),
+    },
+    "ethereum": {
+        "name": "Ethereum", "kind": "evm", "block_time": 12, "confirmations": 3,
+        "rpc": os.getenv("ETHEREUM_RPC_URL", "").strip() or "https://ethereum-rpc.publicnode.com",
+        "explorer": "https://etherscan.io/tx/",
+        "tokens": {
+            "USDT": ("0xdac17f958d2ee523a2206206994597c13d831ec7", 6),
+            "USDC": ("0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", 6),
+        },
+        "native": ("ETH", 18, "ethereum"),
+        "note": "Ethereum network fees are usually $1–5.",
+    },
+    "bsc": {
+        "name": "BSC", "kind": "evm", "block_time": 0.75, "confirmations": 5,
+        "rpc": os.getenv("BSC_RPC_URL", "").strip() or "https://bsc-rpc.publicnode.com",
+        "explorer": "https://bscscan.com/tx/",
+        "tokens": {
+            "USDT": ("0x55d398326f99059ff775485246999027b3197955", 18),
+            "USDC": ("0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d", 18),
+        },
+        "native": ("BNB", 18, "binancecoin"),
+    },
+    "solana": {
+        "name": "Solana", "kind": "solana",
+        "rpc": os.getenv("SOLANA_RPC_URL", "").strip() or "https://api.mainnet-beta.solana.com",
+        "explorer": "https://solscan.io/tx/",
+        "tokens": {
+            "USDT": ("Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB", 6),
+            "USDC": ("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", 6),
+        },
+        "native": ("SOL", 9, "solana"),
+    },
+}
+
+
+def _crypto_address_env(network: str, coin: str) -> str:
+    value = os.getenv(f"CRYPTO_{network.upper()}_{coin}_ADDRESS", "").strip()
+    if not value and network == "polygon" and coin in ("USDT", "USDC"):
+        value = os.getenv(f"CRYPTO_{coin}_ADDRESS", "").strip()  # names from before multi-network
+    return value
+
+
+# (network, coin) -> receive address, in its original case for display. Every coin
+# has its own address, and a payment only counts if that coin went to that address.
+CRYPTO_ADDRESSES: dict[tuple[str, str], str] = {
+    (net, coin): addr
+    for net, cfg in CRYPTO_NETWORKS.items()
+    for coin in [*cfg["tokens"], cfg["native"][0]]
+    if (addr := _crypto_address_env(net, coin))
+}
 ERC20_TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
-CRYPTO_CONFIRMATIONS = 5
 CRYPTO_MAX_BLOCK_SPAN = 500
 SUBS_FILE = "subs.json"
 
@@ -892,6 +953,11 @@ async def _check_negrisk_calldata(
             asyncio.create_task(check_and_alert(wallet, subs))
 
 
+def _v1_trade_shape(row: dict) -> dict:
+    """Data API v2 rows use snake_case; the alert code was written for v1's names."""
+    return {**row, "transactionHash": row.get("transaction_hash", ""), "asset": row.get("token_id", "")}
+
+
 def fetch_recent_trades(wallet: str) -> list[dict]:
     params = {"user": wallet, "type": "TRADE", "limit": 5}
     try:
@@ -901,15 +967,32 @@ def fetch_recent_trades(wallet: str) -> list[dict]:
             return []
         resp.raise_for_status()
         data = resp.json()
-        if isinstance(data, list):
-            return data
         if isinstance(data, dict) and "data" in data:
-            return data["data"]
+            return [_v1_trade_shape(row) for row in data["data"]]
         log.warning("Unexpected API response shape for %s: %s", wallet, type(data))
         return []
     except requests.exceptions.RequestException as exc:
         log.error("API request failed for wallet %s: %s", wallet, exc)
     return []
+
+
+def fetch_trades_since(wallet: str, start_ts: int, max_pages: int = 5) -> list[dict]:
+    """Every trade the wallet made since start_ts (epoch seconds), newest first."""
+    rows: list[dict] = []
+    cursor = None
+    for _ in range(max_pages):
+        # v2 pages by cursor only, and the same filters must be resent on every page.
+        params = {"user": wallet, "type": "TRADE", "start": start_ts, "limit": 500}
+        if cursor:
+            params["cursor"] = cursor
+        resp = requests.get(POLYMARKET_API, params=params, timeout=15)
+        resp.raise_for_status()
+        body = resp.json()
+        rows.extend(_v1_trade_shape(row) for row in body.get("data", []))
+        cursor = (body.get("pagination") or {}).get("next_cursor")
+        if not cursor:
+            break
+    return rows
 
 
 def fetch_current_price(slug: str, outcome: str) -> float | None:
@@ -969,10 +1052,13 @@ def build_poly_embed(wallet: str, trade: dict) -> discord.Embed:
     ts_raw = trade.get("timestamp") or trade.get("createdAt") or ""
 
     try:
-        dt = datetime.datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
+        if isinstance(ts_raw, (int, float)) or str(ts_raw).isdigit():
+            dt = datetime.datetime.fromtimestamp(int(ts_raw), datetime.timezone.utc)  # v2 uses epoch seconds
+        else:
+            dt = datetime.datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
         ts_display = dt.strftime("%Y-%m-%d %H:%M:%S UTC")
-    except (ValueError, AttributeError):
-        ts_display = ts_raw or "Unknown"
+    except (ValueError, AttributeError, OSError):
+        ts_display = str(ts_raw) or "Unknown"
 
     decimal_odds = round(1 / price, 2) if price > 0 else 0
     price_display = f"${price:.2f} ({decimal_odds})"
@@ -1010,7 +1096,8 @@ async def rpc_notify(
     Does NOT wait for REST — all data comes from the blockchain event itself.
     """
     if trade_info.get("usd_value", 0) < minimum_trade_usd(wallet):
-        return  
+        sunshine_on_fill(wallet, token_id=trade_info.get("token_id", ""), side=trade_info.get("side", ""), tx_hash=tx_hash)
+        return
 
     whale_name = WALLET_NAMES.get(wallet.lower()) or WALLET_NAMES.get(wallet) or f"{wallet[:6]}…{wallet[-4:]}"
     side      = trade_info.get("side", "?")
@@ -1036,6 +1123,8 @@ async def rpc_notify(
 
     rpc_alerted_txs.add(tx_hash)
     log.info("⚡ RPC instant alert — %s | %s %s @ %.4f ($%.2f)", whale_name, side, outcome or title[:30], price, usd_value)
+    # Before the DMs below, so the Veritas channel isn't held up by them.
+    sunshine_on_fill(wallet, token_id=trade_info.get("token_id", ""), side=side, tx_hash=tx_hash, alert_embed=embed)
 
    
     for user_id in list(subscribers):
@@ -1238,9 +1327,11 @@ async def check_and_alert(wallet: str, subscribers: set[int]) -> None:
         except (TypeError, ValueError):
             usd_value = 0.0
         if usd_value < minimum_trade_usd(wallet):
+            sunshine_on_fill(wallet, token_id=str(trade.get("asset") or ""), side=str(trade.get("side", "")).upper(),
+                             tx_hash=trade.get("transactionHash", ""))
             continue
 
-        
+
         fingerprint = f"{wallet.lower()}_{trade.get('timestamp') or trade.get('createdAt') or ''}"
         if fingerprint in alerted_trades:
             continue
@@ -1335,6 +1426,8 @@ async def check_and_alert(wallet: str, subscribers: set[int]) -> None:
             continue
         if rest_alert_key:
             alerted_wallet_txs.add(rest_alert_key)
+        sunshine_on_fill(wallet, token_id=str(trade.get("asset") or ""), side=str(trade.get("side", "")).upper(),
+                         tx_hash=tx_hash_rest, alert_embed=embed)
 
        
         for user_id in list(subscribers):
@@ -2077,6 +2170,7 @@ class MyBot(commands.Bot):
                 secret_subscribers.add(int(uid))
             for uid in data.get("__pedropoly__", []):
                 pedro_subscribers.add(int(uid))
+            sunshine_state["active"] = bool(data.get("__sunshine_active__"))
             
             self.tree.on_error = self.on_app_command_error 
             
@@ -3517,15 +3611,46 @@ def _parse_utc(iso: str) -> datetime.datetime:
     return datetime.datetime.fromisoformat(iso.replace("Z", "+00:00"))
 
 
-def _format_token_amount(units: int) -> str:
-    """6-decimal token units as a plain amount: 40370000 -> 40.37, 40371500 -> 40.3715."""
-    whole, frac = f"{units / 1_000_000:.6f}".split(".")
-    return f"{whole}.{frac.rstrip('0').ljust(2, '0')}"
+def _format_units(units: int, decimals: int) -> str:
+    """Base units as a plain amount, at least 2 places: (40370000, 6) -> 40.37."""
+    whole, frac = divmod(units, 10 ** decimals)
+    frac_s = str(frac).rjust(decimals, "0").rstrip("0") if decimals else ""
+    return f"{whole}.{frac_s.ljust(2, '0')}"
+
+
+def _coin_decimals(network: str, coin: str) -> int:
+    cfg = CRYPTO_NETWORKS[network]
+    return cfg["tokens"][coin][1] if coin in cfg["tokens"] else cfg["native"][1]
+
+
+def _is_native(network: str, coin: str) -> bool:
+    return coin == CRYPTO_NETWORKS[network]["native"][0]
+
+
+def _explorer_url(network: str, tx: str) -> str:
+    return CRYPTO_NETWORKS[network]["explorer"] + tx
+
+
+def _tx_key(network: str, tx: str) -> str:
+    # EVM hashes are hex and case-insensitive; Solana signatures are case-sensitive.
+    return f"{network}:{tx if network == 'solana' else tx.lower()}"
+
+
+def _inv_network(inv: dict) -> str:
+    return inv.get("network", "polygon")  # requests made before multi-network were all Polygon
 
 
 def crypto_ready() -> bool:
-   
-    return bool(CRYPTO_RECEIVE_ADDRESSES and POLYGON_RPC_HTTP_URL and CRYPTO_TOKENS)
+    return bool(CRYPTO_ADDRESSES)
+
+
+def crypto_coins(network: str) -> list[str]:
+    cfg = CRYPTO_NETWORKS[network]
+    return [c for c in [*cfg["tokens"], cfg["native"][0]] if (network, c) in CRYPTO_ADDRESSES]
+
+
+def crypto_networks() -> list[str]:
+    return [net for net in CRYPTO_NETWORKS if crypto_coins(net)]
 
 
 def active_crypto_sub(user_id: int | str) -> dict | None:
@@ -3551,17 +3676,38 @@ def _prune_invoices(subs: dict) -> bool:
     return bool(stale)
 
 
-def _cents(units: int) -> int:
-    """Token units (6 decimals) to whole cents, ignoring any dust below a cent."""
-    return units // 10_000
+def _cents(units: int, decimals: int) -> int:
+    """Base units to whole cents (for a $1 stablecoin), ignoring dust below a cent."""
+    return units * 100 // 10 ** decimals
 
 
-def get_or_create_crypto_invoice(user_id: int, token: str) -> dict | None:
-    """The user's current payment request in this coin, or a new one with a unique amount.
+_price_cache: dict = {"at": 0.0, "prices": {}}
 
-    The amount is a whole-cent value between CRYPTO_AMOUNT_MIN_CENTS and
-    CRYPTO_AMOUNT_MAX_CENTS that no other matchable request is using, which is
-    how a deposit is tied to a person. Returns None if every amount is taken.
+
+async def fetch_usd_prices() -> dict[str, float]:
+    """CoinGecko USD prices for every network's native coin, cached for a minute."""
+    now = asyncio.get_running_loop().time()
+    if _price_cache["prices"] and now - _price_cache["at"] < 60:
+        return _price_cache["prices"]
+    ids = ",".join(cfg["native"][2] for cfg in CRYPTO_NETWORKS.values())
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
+        async with session.get(
+            "https://api.coingecko.com/api/v3/simple/price", params={"ids": ids, "vs_currencies": "usd"}
+        ) as resp:
+            resp.raise_for_status()
+            body = await resp.json()
+    prices = {cg_id: float(v["usd"]) for cg_id, v in body.items() if v.get("usd")}
+    _price_cache.update(at=now, prices=prices)
+    return prices
+
+
+async def get_or_create_crypto_invoice(user_id: int, network: str, coin: str) -> dict | None:
+    """The user's current request for this network and coin, or a new one.
+
+    Stablecoins get a whole-cent amount no other open request on the same network
+    and coin is using. Native coins get SUB_PRICE_USD converted at the current
+    price, locked until the request expires. Returns None when every stablecoin
+    amount is taken; raises if a native price can't be fetched.
     """
     subs = get_subs()
     invoices = subs.setdefault("invoices", {})
@@ -3569,25 +3715,40 @@ def get_or_create_crypto_invoice(user_id: int, token: str) -> dict | None:
     _prune_invoices(subs)
 
     for inv in invoices.values():
-        if (inv["user_id"] == str(user_id) and inv["status"] == "open" and inv.get("token") == token
-                and _parse_utc(inv["expires_at"]) > now):
+        if (inv["user_id"] == str(user_id) and inv["status"] == "open" and _inv_network(inv) == network
+                and inv.get("token") == coin and _parse_utc(inv["expires_at"]) > now):
             return inv
 
-    taken = {_cents(inv["amount_units"]) for inv in invoices.values() if inv["status"] == "open"}
-    free = [c for c in range(CRYPTO_AMOUNT_MIN_CENTS, CRYPTO_AMOUNT_MAX_CENTS + 1) if c not in taken]
-    if not free:
-        return None
-
+    decimals = _coin_decimals(network, coin)
     invoice = {
         "id": str(uuid.uuid4())[:8],
         "user_id": str(user_id),
-        "token": token,
-        "amount_units": random.choice(free) * 10_000,
+        "network": network,
+        "token": coin,
+        "decimals": decimals,
         "created_at": now.isoformat(),
         "expires_at": (now + datetime.timedelta(minutes=CRYPTO_INVOICE_MINUTES)).isoformat(),
         "status": "open",
     }
-    invoices[invoice["id"]] = invoice
+
+    if _is_native(network, coin):
+        price = (await fetch_usd_prices())[CRYPTO_NETWORKS[network]["native"][2]]
+        # Enough places that one step is under a cent, rounded up so the payment covers the price.
+        places = min(decimals, max(2, math.ceil(math.log10(price * 100))))
+        shown = math.ceil(SUB_PRICE_USD / price * 10 ** places)
+        invoice.update(native=True, price_usd=price, amount_units=shown * 10 ** (decimals - places))
+    else:
+        taken = {
+            _cents(inv["amount_units"], inv.get("decimals", 6)) for inv in invoices.values()
+            if inv["status"] == "open" and _inv_network(inv) == network and inv.get("token") == coin
+        }
+        free = [c for c in range(CRYPTO_AMOUNT_MIN_CENTS, CRYPTO_AMOUNT_MAX_CENTS + 1) if c not in taken]
+        if not free:
+            return None
+        invoice["amount_units"] = random.choice(free) * 10 ** decimals // 100
+
+    subs = get_subs()  # re-read: the price lookup awaited
+    subs.setdefault("invoices", {})[invoice["id"]] = invoice
     save_subs(subs)
     return invoice
 
@@ -3653,43 +3814,46 @@ async def revoke_sub(user_id: int | str, reason: str) -> bool:
     return True
 
 
-async def _apply_crypto_deposit(event: dict) -> None:
-    """Match one incoming token transfer to an open payment request."""
-    key = f"{event['transactionHash']}:{int(event['logIndex'], 16)}"
+def _tx_used(subs: dict, network: str, tx: str) -> bool:
+    key = _tx_key(network, tx)
+    return any(
+        inv.get("tx") and _tx_key(_inv_network(inv), inv["tx"]) == key
+        for inv in subs.get("invoices", {}).values()
+    )
+
+
+async def _apply_crypto_deposit(network: str, coin: str, amount: int, tx: str, right_address: bool) -> None:
+    """Match one incoming stablecoin transfer to an open request by its cent amount."""
     subs = get_subs()
     seen = subs.setdefault("seen_tx", [])
-    if key in seen:
+    seen_key = f"{_tx_key(network, tx)}:{coin}"
+    if seen_key in seen or _tx_used(subs, network, tx):
         return
-    seen.append(key)
+    seen.append(seen_key)
     del seen[:-500]
 
-    amount = int(event["data"], 16)
-    token = CRYPTO_TOKENS.get(event["address"].lower(), "?")
-    tx = event["transactionHash"]
-    to_address = "0x" + event["topics"][2][-40:].lower()
-    if any(inv.get("tx") == tx for inv in subs.get("invoices", {}).values()):
-        save_subs(subs)
-        return
-
-    right_address = CRYPTO_RECEIVE_ADDRESSES.get(token, "").lower() == to_address
+    decimals = _coin_decimals(network, coin)
     invoice = next(
         (inv for inv in subs.get("invoices", {}).values()
-         if inv["status"] == "open" and inv.get("token") == token
-         and _cents(inv["amount_units"]) == _cents(amount)),
+         if inv["status"] == "open" and not inv.get("native") and _inv_network(inv) == network
+         and inv.get("token") == coin and _cents(inv["amount_units"], inv.get("decimals", 6)) == _cents(amount, decimals)),
         None,
     ) if right_address else None
 
     if invoice is None:
         unmatched = subs.setdefault("unmatched", [])
-        unmatched.append({"tx": tx, "token": token, "amount_units": amount, "seen_at": _utcnow().isoformat()})
+        unmatched.append({
+            "network": network, "tx": tx, "token": coin, "amount_units": amount,
+            "decimals": decimals, "seen_at": _utcnow().isoformat(),
+        })
         del unmatched[:-25]
         save_subs(subs)
-        log.warning("Unmatched crypto deposit: %s %s in %s", _format_token_amount(amount), token, tx)
+        log.warning("Unmatched crypto deposit on %s: %s %s in %s", network, _format_units(amount, decimals), coin, tx)
         return
 
-    invoice.update(status="paid", tx=tx, token=token, paid_units=amount, paid_at=_utcnow().isoformat())
+    invoice.update(status="paid", tx=tx, paid_units=amount, paid_at=_utcnow().isoformat())
     save_subs(subs)
-    await _finish_crypto_payment(invoice, amount, token, tx)
+    await _finish_crypto_payment(invoice, amount, tx)
 
 
 # Live payment cards, so a confirmed payment can flip "Waiting..." to "received".
@@ -3698,13 +3862,16 @@ async def _apply_crypto_deposit(event: dict) -> None:
 _payment_cards: dict[str, discord.Interaction] = {}
 
 
-async def _finish_crypto_payment(invoice: dict, amount: int, token: str, tx: str) -> None:
+async def _finish_crypto_payment(invoice: dict, amount: int, tx: str) -> None:
+    network, coin = _inv_network(invoice), invoice["token"]
+    shown = f"{_format_units(amount, invoice.get('decimals', 6))} {coin}"
+    link = _explorer_url(network, tx)
     expires = await grant_sub(invoice["user_id"], SUB_PERIOD_DAYS, "Crypto", tx=tx)
-    log.info("Crypto sub paid by %s (%s %s, %s)", invoice["user_id"], _format_token_amount(amount), token, tx)
+    log.info("Crypto sub paid by %s (%s on %s, %s)", invoice["user_id"], shown, network, tx)
     await _dm_user(
         invoice["user_id"],
-        f"✅ Payment received ({_format_token_amount(amount)} {token}). You're subscribed to **Veritas Sports** "
-        f"until <t:{int(expires.timestamp())}:F>.\nhttps://polygonscan.com/tx/{tx}",
+        f"✅ Payment received ({shown} on {CRYPTO_NETWORKS[network]['name']}). You're subscribed to "
+        f"**Veritas Sports** until <t:{int(expires.timestamp())}:F>.\n{link}",
     )
 
     card = _payment_cards.pop(invoice["id"], None)
@@ -3712,9 +3879,9 @@ async def _finish_crypto_payment(invoice: dict, amount: int, token: str, tx: str
         embed = discord.Embed(
             title="Payment Received",
             description=(
-                f"**{_format_token_amount(amount)} {token}** received.\n\n"
+                f"**{shown}** received on {CRYPTO_NETWORKS[network]['name']}.\n\n"
                 f"You're subscribed until <t:{int(expires.timestamp())}:F>.\n"
-                f"[View transaction](https://polygonscan.com/tx/{tx})"
+                f"[View transaction]({link})"
             ),
             color=discord.Color(0x010101),
         )
@@ -3725,97 +3892,165 @@ async def _finish_crypto_payment(invoice: dict, amount: int, token: str, tx: str
             pass
 
 
-_TX_HASH_RE = re.compile(r"^0x[0-9a-fA-F]{64}$")
+async def _json_rpc(url: str, method: str, params: list) -> dict:
+    """One JSON-RPC call. Returns the response body, or {} if the request failed."""
+    def call() -> dict:
+        try:
+            return requests.post(
+                url, json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params}, timeout=10
+            ).json()
+        except Exception as exc:
+            log.debug("RPC %s to %s failed: %s", method, url, exc)
+            return {}
+    return await asyncio.get_running_loop().run_in_executor(None, call)
 
 
-async def claim_crypto_tx(user_id: int, tx_hash: str) -> str:
-    """Credit a payment by its tx hash, for when the amount didn't match exactly.
+async def _verify_evm_payment(network: str, coin: str, tx_hash: str) -> tuple[int, datetime.datetime] | str:
+    """(amount received, time sent) for a payment of this coin to its address, or why not."""
+    cfg = CRYPTO_NETWORKS[network]
+    name, rpc, address = cfg["name"], cfg["rpc"], CRYPTO_ADDRESSES[(network, coin)].lower()
 
-    The transfer must be an accepted coin sent to that coin's address, at least
-    CRYPTO_MIN_CLAIM_CENTS, confirmed, sent after the user opened a payment
-    request, and not already used. Returns a message for the user.
-    """
-    tx_hash = tx_hash.strip()
-    if not _TX_HASH_RE.match(tx_hash):
-        return "❌ That doesn't look like a transaction ID. It starts with `0x` and is 66 characters long."
-    tx_lower = tx_hash.lower()
-
-    def used(subs: dict) -> bool:
-        return any((inv.get("tx") or "").lower() == tx_lower for inv in subs.get("invoices", {}).values())
-
-    subs = get_subs()
-    if used(subs):
-        return "❌ That transaction has already been used for a subscription."
-    if not any(inv["user_id"] == str(user_id) and inv["status"] == "open" for inv in subs.get("invoices", {}).values()):
-        return "❌ Start a payment from `/subscribe` first, then send the transaction ID."
-
-    loop = asyncio.get_running_loop()
-
-    def rpc(method: str, params: list) -> dict:
-        return _rpc_post({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
-
-    receipt = (await loop.run_in_executor(None, rpc, "eth_getTransactionReceipt", [tx_hash])).get("result")
+    receipt = (await _json_rpc(rpc, "eth_getTransactionReceipt", [tx_hash])).get("result")
     if not receipt:
-        return "⏳ That transaction isn't on Polygon yet. Wait a minute and try again, and check it was sent on **Polygon**."
+        return f"⏳ That transaction isn't on {name} yet. Wait a minute, and check it was sent on **{name}**."
     if receipt.get("status") != "0x1":
         return "❌ That transaction failed on-chain, so no payment went through."
-
-    latest_hex = (await loop.run_in_executor(None, rpc, "eth_blockNumber", [])).get("result")
-    if not latest_hex or int(latest_hex, 16) - int(receipt["blockNumber"], 16) < CRYPTO_CONFIRMATIONS:
+    latest_hex = (await _json_rpc(rpc, "eth_blockNumber", [])).get("result")
+    if not latest_hex or int(latest_hex, 16) - int(receipt["blockNumber"], 16) < cfg["confirmations"]:
         return "⏳ That payment is still confirming. Try again in a minute."
 
-    transfer = None
-    for entry in receipt.get("logs", []):
-        topics = entry.get("topics") or []
-        token = CRYPTO_TOKENS.get((entry.get("address") or "").lower())
-        if not token or len(topics) < 3 or topics[0].lower() != ERC20_TRANSFER_TOPIC:
-            continue
-        if "0x" + topics[2][-40:].lower() == CRYPTO_RECEIVE_ADDRESSES[token].lower():
-            transfer = (entry, token, int(entry["data"], 16))
-            break
-    if transfer is None:
-        return (
-            "❌ That transaction didn't send "
-            f"{CRYPTO_TOKENS_LABEL} to the Veritas address for that coin on Polygon."
+    if _is_native(network, coin):
+        tx = (await _json_rpc(rpc, "eth_getTransactionByHash", [tx_hash])).get("result") or {}
+        amount = int(tx.get("value") or "0x0", 16) if (tx.get("to") or "").lower() == address else 0
+    else:
+        contract = cfg["tokens"][coin][0]
+        amount = sum(
+            int(entry["data"], 16) for entry in receipt.get("logs", [])
+            if (entry.get("address") or "").lower() == contract
+            and len(entry.get("topics") or []) >= 3
+            and entry["topics"][0].lower() == ERC20_TRANSFER_TOPIC
+            and "0x" + entry["topics"][2][-40:].lower() == address
         )
-    entry, token, amount = transfer
-    if _cents(amount) < CRYPTO_MIN_CLAIM_CENTS:
-        return (
-            f"❌ That payment was {_format_token_amount(amount)} {token}, below the "
-            f"{CRYPTO_MIN_CLAIM_CENTS / 100:.2f} minimum. An admin can help with the difference."
-        )
+    if amount <= 0:
+        return f"❌ That transaction didn't send {coin} to the Veritas {coin} address on {name}."
 
-    block = (await loop.run_in_executor(None, rpc, "eth_getBlockByNumber", [receipt["blockNumber"], False])).get("result")
+    block = (await _json_rpc(rpc, "eth_getBlockByNumber", [receipt["blockNumber"], False])).get("result")
     if not block:
         return "⏳ Couldn't check that payment right now. Try again in a minute."
-    sent_at = datetime.datetime.fromtimestamp(int(block["timestamp"], 16), datetime.timezone.utc)
+    return amount, datetime.datetime.fromtimestamp(int(block["timestamp"], 16), datetime.timezone.utc)
 
-    # Re-read: the scanner may have handled this tx while we were checking it.
+
+def _solana_token_delta(meta: dict, owner: str, mint: str) -> int:
+    """How much of a token the owner's accounts gained in a transaction."""
+    def balances(key: str) -> dict[int, int]:
+        return {
+            b["accountIndex"]: int(b["uiTokenAmount"]["amount"])
+            for b in meta.get(key) or []
+            if b.get("owner") == owner and b.get("mint") == mint
+        }
+    pre, post = balances("preTokenBalances"), balances("postTokenBalances")
+    return sum(post.get(i, 0) - pre.get(i, 0) for i in set(pre) | set(post))
+
+
+async def _solana_tx(signature: str) -> dict | None:
+    return (await _json_rpc(CRYPTO_NETWORKS["solana"]["rpc"], "getTransaction", [
+        # Version 1 is the newest transaction format and most traffic uses it; asking
+        # for less makes the RPC refuse those transactions outright.
+        signature, {"encoding": "jsonParsed", "commitment": "finalized", "maxSupportedTransactionVersion": 1},
+    ])).get("result")
+
+
+async def _verify_solana_payment(coin: str, signature: str) -> tuple[int, datetime.datetime] | str:
+    """(amount received, time sent) for a payment of this coin to its address, or why not."""
+    tx = await _solana_tx(signature)
+    if not tx:
+        return "⏳ That transaction isn't finalized on Solana yet (it takes about 30 seconds). Try again shortly."
+    meta = tx.get("meta") or {}
+    if meta.get("err"):
+        return "❌ That transaction failed on-chain, so no payment went through."
+    address = CRYPTO_ADDRESSES[("solana", coin)]
+
+    if _is_native("solana", coin):
+        keys = [k["pubkey"] if isinstance(k, dict) else k for k in tx["transaction"]["message"]["accountKeys"]]
+        amount = 0
+        if address in keys:
+            i = keys.index(address)
+            amount = meta["postBalances"][i] - meta["preBalances"][i]
+    else:
+        amount = _solana_token_delta(meta, address, CRYPTO_NETWORKS["solana"]["tokens"][coin][0])
+    if amount <= 0:
+        return f"❌ That transaction didn't send {coin} to the Veritas {coin} address on Solana."
+    if not tx.get("blockTime"):
+        return "⏳ Couldn't check that payment right now. Try again in a minute."
+    return amount, datetime.datetime.fromtimestamp(tx["blockTime"], datetime.timezone.utc)
+
+
+_TX_HASH_RE = re.compile(r"^0x[0-9a-fA-F]{64}$")
+_SOLANA_SIG_RE = re.compile(r"^[1-9A-HJ-NP-Za-km-z]{80,90}$")
+
+
+async def claim_crypto_tx(user_id: int, invoice_id: str, tx_ref: str) -> str:
+    """Credit a payment by its transaction ID: always for native coins, and for
+    stablecoins when the amount didn't match exactly. Returns a message for the user.
+
+    The transfer must be this request's coin sent to that coin's address on this
+    network, confirmed, big enough, sent after the request was opened, and not
+    already used.
+    """
+    tx_ref = tx_ref.strip()
     subs = get_subs()
-    if used(subs):
-        return "❌ That transaction has already been used for a subscription."
-    # Only a request opened before the payment can claim it, so a payment
-    # someone else made earlier can't be taken.
-    skew = datetime.timedelta(minutes=5)
-    candidates = [
-        inv for inv in subs.get("invoices", {}).values()
-        if inv["user_id"] == str(user_id) and inv["status"] == "open"
-        and _parse_utc(inv["created_at"]) - skew <= sent_at
-    ]
-    if not candidates:
-        return "❌ That payment was sent before you started this payment request, so it can't be claimed here."
-    invoice = next((inv for inv in candidates if inv.get("token") == token), candidates[0])
+    invoice = subs.get("invoices", {}).get(invoice_id)
+    if not invoice or invoice["user_id"] != str(user_id):
+        return "❌ This payment request isn't active anymore. Run `/subscribe` to start a new one."
+    if invoice["status"] == "paid":
+        return "✅ This payment is already confirmed."
+    network, coin = _inv_network(invoice), invoice["token"]
 
-    invoice.update(status="paid", tx=tx_hash, token=token, paid_units=amount,
-                   paid_at=_utcnow().isoformat(), claimed=True)
-    seen = subs.setdefault("seen_tx", [])
-    seen.extend(f"{tx_hash}:{int(e['logIndex'], 16)}" for e in receipt.get("logs", []))
-    del seen[:-500]
-    subs["unmatched"] = [u for u in subs.get("unmatched", []) if u["tx"].lower() != tx_lower]
+    if network == "solana":
+        if not _SOLANA_SIG_RE.match(tx_ref):
+            return "❌ That doesn't look like a Solana transaction signature (a long string of letters and numbers)."
+    elif not _TX_HASH_RE.match(tx_ref):
+        return "❌ That doesn't look like a transaction ID. It starts with `0x` and is 66 characters long."
+    if _tx_used(subs, network, tx_ref):
+        return "❌ That transaction has already been used for a subscription."
+
+    result = (await _verify_solana_payment(coin, tx_ref) if network == "solana"
+              else await _verify_evm_payment(network, coin, tx_ref))
+    if isinstance(result, str):
+        return result
+    amount, sent_at = result
+
+    decimals = invoice.get("decimals", 6)
+    if invoice.get("native"):
+        if amount < invoice["amount_units"] * CRYPTO_NATIVE_MIN_RATIO:
+            return (
+                f"❌ That payment was {_format_units(amount, decimals)} {coin}, short of the "
+                f"{_format_units(invoice['amount_units'], decimals)} {coin} quoted. An admin can help with the difference."
+            )
+    elif _cents(amount, decimals) < CRYPTO_MIN_CLAIM_CENTS:
+        return (
+            f"❌ That payment was {_format_units(amount, decimals)} {coin}, below the "
+            f"{CRYPTO_MIN_CLAIM_CENTS / 100:.2f} minimum. An admin can help with the difference."
+        )
+    # Only a payment made after this request was opened can claim it, so someone
+    # can't take a payment another person made earlier.
+    if sent_at < _parse_utc(invoice["created_at"]) - datetime.timedelta(minutes=5):
+        return "❌ That payment was sent before you started this payment request, so it can't be claimed here."
+
+    subs = get_subs()  # re-read: the scanner may have used this tx while we checked it
+    invoice = subs.get("invoices", {}).get(invoice_id)
+    if _tx_used(subs, network, tx_ref):
+        return "❌ That transaction has already been used for a subscription."
+    if not invoice or invoice["status"] != "open":
+        return "✅ This payment is already confirmed."
+    invoice.update(status="paid", tx=tx_ref, paid_units=amount, paid_at=_utcnow().isoformat(), claimed=True)
+    key = _tx_key(network, tx_ref)
+    subs["unmatched"] = [u for u in subs.get("unmatched", [])
+                         if _tx_key(u.get("network", "polygon"), u["tx"]) != key]
     save_subs(subs)
 
-    await _finish_crypto_payment(invoice, amount, token, tx_hash)
-    return f"✅ Payment of {_format_token_amount(amount)} {token} confirmed. Check your DMs."
+    await _finish_crypto_payment(invoice, amount, tx_ref)
+    return f"✅ Payment of {_format_units(amount, decimals)} {coin} confirmed. Check your DMs."
 
 
 @tasks.loop(seconds=30)
@@ -3828,64 +4063,126 @@ async def crypto_payment_loop() -> None:
 
 
 async def _scan_crypto_payments() -> None:
-    """Scan Polygon for token transfers into the receive address while anyone has
-    an open payment request. Resumes from the last scanned block after a restart."""
+    """Watch for stablecoin deposits on each network that has an open request.
+    Native coins are confirmed by transaction ID instead."""
     if not crypto_ready():
         return
     subs = get_subs()
-    pruned = _prune_invoices(subs)
-    if not any(inv["status"] == "open" for inv in subs.get("invoices", {}).values()):
-        if "last_block" in subs or pruned:
-            subs.pop("last_block", None)
-            save_subs(subs)
-        return
-    if pruned:
+    changed = _prune_invoices(subs)
+    if subs.pop("last_block", None) is not None:  # pre-multi-network scan position
+        changed = True
+    open_invoices = [inv for inv in subs.get("invoices", {}).values()
+                     if inv["status"] == "open" and not inv.get("native")]
+    active = {_inv_network(inv) for inv in open_invoices}
+    scan = subs.setdefault("scan", {})
+    for net in [n for n in scan if n not in active]:
+        del scan[net]  # nothing to watch, so start fresh next time
+        changed = True
+    if changed:
         save_subs(subs)
 
-    loop = asyncio.get_running_loop()
-    try:
-        block_resp = await loop.run_in_executor(
-            None, lambda: _rpc_post({"jsonrpc": "2.0", "id": 1, "method": "eth_blockNumber", "params": []})
-        )
-        latest = int(block_resp["result"], 16) - CRYPTO_CONFIRMATIONS
-    except Exception as exc:
-        log.debug("Crypto scan: block number failed: %s", exc)
-        return
+    for net in active:
+        oldest = min(_parse_utc(inv["created_at"]) for inv in open_invoices if _inv_network(inv) == net)
+        try:
+            if CRYPTO_NETWORKS[net]["kind"] == "solana":
+                await _scan_solana(oldest)
+            else:
+                await _scan_evm(net)
+        except Exception as exc:
+            log.error("Crypto scan failed on %s: %s", net, exc)
 
-    last = subs.get("last_block")
-   
-    start = latest - 300 if last is None else last + 1
-    start = max(start, latest - 43_200) 
+
+async def _scan_evm(network: str) -> None:
+    cfg = CRYPTO_NETWORKS[network]
+    contracts = {cfg["tokens"][c][0]: c for c in cfg["tokens"] if (network, c) in CRYPTO_ADDRESSES}
+    if not contracts:
+        return
+    recipients = list(dict.fromkeys(CRYPTO_ADDRESSES[(network, c)].lower() for c in contracts.values()))
+
+    latest_hex = (await _json_rpc(cfg["rpc"], "eth_blockNumber", [])).get("result")
+    if not latest_hex:
+        return
+    latest = int(latest_hex, 16) - cfg["confirmations"]
+    last = get_subs().get("scan", {}).get(network)
+    # No saved position means a request was just opened: ten minutes back is plenty.
+    start = latest - int(600 / cfg["block_time"]) if last is None else last + 1
+    start = max(start, latest - int(86_400 / cfg["block_time"]))  # never more than a day behind
 
     for _ in range(10):
         if start > latest:
             break
         end = min(start + CRYPTO_MAX_BLOCK_SPAN - 1, latest)
-        log_filter = {
+        body = await _json_rpc(cfg["rpc"], "eth_getLogs", [{
             "fromBlock": hex(start),
             "toBlock": hex(end),
-            "address": list(CRYPTO_TOKENS),
-            "topics": [
-                ERC20_TRANSFER_TOPIC, None,
-                [_topic_address(a) for a in dict.fromkeys(CRYPTO_RECEIVE_ADDRESSES.values())],
-            ],
-        }
-        logs_resp = await loop.run_in_executor(
-            None, lambda f=log_filter: _rpc_post({"jsonrpc": "2.0", "id": 2, "method": "eth_getLogs", "params": [f]})
-        )
-        if "result" not in logs_resp:
-            log.warning("Crypto scan: getLogs failed for %s-%s: %s", start, end, logs_resp.get("error"))
-            return  
-        for event in logs_resp["result"]:
+            "address": list(contracts),
+            "topics": [ERC20_TRANSFER_TOPIC, None, [_topic_address(a) for a in recipients]],
+        }])
+        if "result" not in body:
+            log.warning("Crypto scan on %s: getLogs failed for %s-%s: %s", network, start, end, body.get("error"))
+            return  # retry this range next tick
+        for event in body["result"]:
+            coin = contracts.get(event["address"].lower())
+            if not coin:
+                continue
+            to_address = "0x" + event["topics"][2][-40:].lower()
+            right_address = to_address == CRYPTO_ADDRESSES[(network, coin)].lower()
             try:
-                await _apply_crypto_deposit(event)
+                await _apply_crypto_deposit(network, coin, int(event["data"], 16), event["transactionHash"], right_address)
             except Exception as exc:
                 log.error("Crypto deposit handling failed for %s: %s", event.get("transactionHash"), exc)
 
         subs = get_subs()
-        subs["last_block"] = end
+        subs.setdefault("scan", {})[network] = end
         save_subs(subs)
         start = end + 1
+
+
+async def _scan_solana(oldest_request: datetime.datetime) -> None:
+    """Check each receiving token account for new finalized transfers in."""
+    rpc = CRYPTO_NETWORKS["solana"]["rpc"]
+    for coin, (mint, _) in CRYPTO_NETWORKS["solana"]["tokens"].items():
+        owner = CRYPTO_ADDRESSES.get(("solana", coin))
+        if not owner:
+            continue
+        accounts = (await _json_rpc(rpc, "getTokenAccountsByOwner", [
+            owner, {"mint": mint}, {"encoding": "jsonParsed", "commitment": "finalized"},
+        ])).get("result")
+        if not accounts:
+            continue
+
+        for account in (a["pubkey"] for a in accounts.get("value", [])):
+            last = get_subs().get("scan", {}).get("solana", {}).get(account)
+            options = {"limit": 50, "commitment": "finalized"}
+            if last:
+                options["until"] = last
+            sigs = (await _json_rpc(rpc, "getSignaturesForAddress", [account, options])).get("result")
+            if sigs is None:
+                continue
+
+            newest_done = last
+            cutoff = (oldest_request - datetime.timedelta(minutes=5)).timestamp()
+            for sig in reversed(sigs):  # oldest first, so the saved position only moves forward
+                # With no saved position, skip transfers from before any open request.
+                if not last and (sig.get("blockTime") or 0) < cutoff:
+                    newest_done = sig["signature"]
+                    continue
+                if not sig.get("err"):
+                    tx = await _solana_tx(sig["signature"])
+                    if tx is None:
+                        break  # not retrievable yet; pick up from here next tick
+                    delta = _solana_token_delta(tx.get("meta") or {}, owner, mint)
+                    if delta > 0:
+                        try:
+                            await _apply_crypto_deposit("solana", coin, delta, sig["signature"], True)
+                        except Exception as exc:
+                            log.error("Crypto deposit handling failed for %s: %s", sig["signature"], exc)
+                newest_done = sig["signature"]
+
+            if newest_done and newest_done != last:
+                subs = get_subs()
+                subs.setdefault("scan", {}).setdefault("solana", {})[account] = newest_done
+                save_subs(subs)
 
 
 @tasks.loop(minutes=10)
@@ -3963,71 +4260,193 @@ async def load_all_subs() -> tuple[list[dict], str | None]:
     return subs, note
 
 
+VERITAS_BLACK = discord.Color(0x010101)  # Discord draws 0x000000 as "no colour" (grey)
+
+
+def build_subscribe_embed(user_id: int) -> discord.Embed:
+    description = (
+        f"**${SUB_PRICE_USD} for {SUB_PERIOD_DAYS} days.** Choose how you'd like to pay:\n\n"
+        "**Card (Whop):** after checkout, connect your Discord account on Whop so your sub is linked to you here.\n"
+    )
+    networks = crypto_networks()
+    if networks:
+        names = ", ".join(CRYPTO_NETWORKS[n]["name"] for n in networks)
+        description += f"**Crypto:** USDT, USDC or the network's own coin on {names}."
+    current = active_crypto_sub(user_id)
+    if current:
+        description += (
+            f"\n\n✅ You're subscribed until <t:{int(_parse_utc(current['expires_at']).timestamp())}:D>. "
+            f"Paying with crypto again adds {SUB_PERIOD_DAYS} days."
+        )
+    return discord.Embed(title="Subscribe to Veritas Sports", description=description, color=VERITAS_BLACK)
+
+
 class SubscribeView(ui.View):
     def __init__(self):
         super().__init__(timeout=None)
         self.add_item(ui.Button(label="Pay with Card (Whop)", style=discord.ButtonStyle.link, url=VERITAS_WHOP_URL))
-        for token in CRYPTO_RECEIVE_ADDRESSES:
-            btn = ui.Button(label=f"Pay with {token} (Polygon)", style=discord.ButtonStyle.secondary)
-            btn.callback = lambda interaction, t=token: self.pay_crypto(interaction, t)
-            self.add_item(btn)
+        if crypto_ready():
+            crypto_btn = ui.Button(label="Pay with Crypto", style=discord.ButtonStyle.secondary)
+            crypto_btn.callback = self.pay_crypto
+            self.add_item(crypto_btn)
 
-    async def pay_crypto(self, interaction: discord.Interaction, token: str):
-        if not crypto_ready():
-            return await interaction.response.send_message("❌ Crypto payments aren't set up yet.", ephemeral=True)
-        invoice = get_or_create_crypto_invoice(interaction.user.id, token)
+    async def pay_crypto(self, interaction: discord.Interaction):
+        await interaction.response.edit_message(embed=build_network_embed(), view=NetworkPickerView())
+
+
+def _back_button(callback) -> ui.Button:
+    btn = ui.Button(label="Back", style=discord.ButtonStyle.secondary, row=1)
+    btn.callback = callback
+    return btn
+
+
+def build_network_embed() -> discord.Embed:
+    lines = []
+    for net in crypto_networks():
+        cfg = CRYPTO_NETWORKS[net]
+        line = f"**{cfg['name']}** · {', '.join(crypto_coins(net))}"
+        if cfg.get("note"):
+            line += f"\n-# {cfg['note']}"
+        lines.append(line)
+    return discord.Embed(
+        title="Pay with Crypto",
+        description="Choose a network.\n\n" + "\n".join(lines),
+        color=VERITAS_BLACK,
+    )
+
+
+class NetworkPickerView(ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+        for net in crypto_networks():
+            btn = ui.Button(label=CRYPTO_NETWORKS[net]["name"], style=discord.ButtonStyle.primary)
+            btn.callback = lambda interaction, n=net: self.pick(interaction, n)
+            self.add_item(btn)
+        self.add_item(_back_button(self.back))
+
+    async def pick(self, interaction: discord.Interaction, network: str):
+        await interaction.response.edit_message(embed=build_coin_embed(network), view=CoinPickerView(network))
+
+    async def back(self, interaction: discord.Interaction):
+        await interaction.response.edit_message(embed=build_subscribe_embed(interaction.user.id), view=SubscribeView())
+
+
+def build_coin_embed(network: str) -> discord.Embed:
+    cfg = CRYPTO_NETWORKS[network]
+    coins = crypto_coins(network)
+    stables = [c for c in coins if not _is_native(network, c)]
+    lines = []
+    if stables:
+        lines.append(f"**{' / '.join(stables)}:** confirmed automatically once it lands.")
+    if cfg["native"][0] in coins:
+        lines.append(
+            f"**{cfg['native'][0]}:** price locked for {CRYPTO_INVOICE_MINUTES} minutes. "
+            "After sending, you'll paste your transaction ID."
+        )
+    if cfg.get("note"):
+        lines.append(f"-# {cfg['note']}")
+    return discord.Embed(
+        title=f"Pay on {cfg['name']}",
+        description="Choose a coin.\n\n" + "\n".join(lines),
+        color=VERITAS_BLACK,
+    )
+
+
+class CoinPickerView(ui.View):
+    def __init__(self, network: str):
+        super().__init__(timeout=None)
+        self.network = network
+        for coin in crypto_coins(network):
+            btn = ui.Button(label=coin, style=discord.ButtonStyle.primary)
+            btn.callback = lambda interaction, c=coin: self.pick(interaction, c)
+            self.add_item(btn)
+        self.add_item(_back_button(self.back))
+
+    async def pick(self, interaction: discord.Interaction, coin: str):
+        try:
+            invoice = await get_or_create_crypto_invoice(interaction.user.id, self.network, coin)
+        except Exception as exc:
+            log.error("Could not create %s %s payment: %s", self.network, coin, exc)
+            return await interaction.response.send_message(
+                f"❌ Couldn't get the {coin} price right now. Try again in a minute, or pick a stablecoin.",
+                ephemeral=True,
+            )
         if invoice is None:
             return await interaction.response.send_message(
                 "❌ Too many crypto payments are in progress right now. Try again in a few minutes.", ephemeral=True
             )
-
-        await interaction.response.send_message(
-            embed=build_payment_card(invoice, token), view=PaymentCardView(token), ephemeral=True
-        )
+        await interaction.response.edit_message(embed=build_payment_card(invoice), view=PaymentCardView(invoice))
         _payment_cards[invoice["id"]] = interaction
 
+    async def back(self, interaction: discord.Interaction):
+        await interaction.response.edit_message(embed=build_network_embed(), view=NetworkPickerView())
 
-def build_payment_card(invoice: dict, token: str) -> discord.Embed:
+
+def build_payment_card(invoice: dict) -> discord.Embed:
     """The payment screen: amount, network and address."""
-    address = CRYPTO_RECEIVE_ADDRESSES[token]
-    amount = _format_token_amount(invoice["amount_units"])
+    network, coin = _inv_network(invoice), invoice["token"]
+    name = CRYPTO_NETWORKS[network]["name"]
+    address = CRYPTO_ADDRESSES[(network, coin)]
+    amount = _format_units(invoice["amount_units"], invoice.get("decimals", 6))
     deadline = int(_parse_utc(invoice["expires_at"]).timestamp())
+
+    if invoice.get("native"):
+        heading = "SEND"
+        value_line = (
+            f"≈ ${SUB_PRICE_USD} USD at ${invoice['price_usd']:,.2f} per {coin} · Network: **{name}**"
+        )
+        how = (
+            f"Only send **{coin}** on **{name}**. Other coins or networks won't count and may be lost.\n"
+            f"**After sending, tap I've sent it** and paste your transaction ID. "
+            f"{coin} payments are confirmed by transaction ID, not detected automatically."
+        )
+        footer = f"Payment ID: {invoice['id']} • Price locked until the invoice expires"
+    else:
+        heading = "SEND EXACTLY"
+        value_line = f"≈ ${amount} USD · Network: **{name}**"
+        how = (
+            f"Only send **{coin}** on **{name}**. Other coins or networks won't count and may be lost.\n"
+            "Sent a different amount, or an exchange took its fee out? Tap **I sent a different amount**."
+        )
+        footer = f"Payment ID: {invoice['id']} • Waiting for payment confirmation…"
+
     embed = discord.Embed(
         title="Complete Payment",
         description=(
             f"Invoice expires <t:{deadline}:R>\n\n"
-            f"**SEND EXACTLY**\n"
-            f"# {amount} {token}\n"
-            f"≈ ${amount} USD · Network: **Polygon**\n\n"
+            f"**{heading}**\n"
+            f"# {amount} {coin}\n"
+            f"{value_line}\n\n"
             f"**TO ADDRESS**\n"
             f"```{address}```"
         ),
-        color=discord.Color(0x010101),
+        color=VERITAS_BLACK,
     )
-    embed.add_field(
-        name="Before you send",
-        value=(
-            f"Only send **{token}** on **Polygon**. Other coins or networks won't count and may be lost.\n"
-            "Sent a different amount, or an exchange took its fee out? Tap **I sent a different amount**."
-        ),
-        inline=False,
-    )
-    embed.set_footer(text=f"Payment ID: {invoice['id']} • Waiting for payment confirmation…")
+    embed.add_field(name="Before you send", value=how, inline=False)
+    embed.set_footer(text=footer)
     return embed
 
 
 class TxClaimModal(ui.Modal, title="Confirm your payment"):
-    tx_hash = ui.TextInput(
-        label="Transaction ID (tx hash)",
-        placeholder="0x… (copy it from your wallet or exchange's withdrawal details)",
-        min_length=66,
-        max_length=66,
-    )
+    def __init__(self, invoice_id: str, network: str):
+        super().__init__()
+        self.invoice_id = invoice_id
+        solana = network == "solana"
+        self.tx_ref = ui.TextInput(
+            label="Transaction signature" if solana else "Transaction ID (tx hash)",
+            placeholder=(
+                "Copy it from your wallet or exchange's withdrawal details"
+                if solana else "0x… from your wallet or exchange's withdrawal details"
+            ),
+            min_length=60,
+            max_length=100,
+        )
+        self.add_item(self.tx_ref)
 
     async def on_submit(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True, thinking=True)
         try:
-            message = await claim_crypto_tx(interaction.user.id, self.tx_hash.value)
+            message = await claim_crypto_tx(interaction.user.id, self.invoice_id, self.tx_ref.value)
         except Exception as exc:
             log.error("Tx claim failed for %s: %s", interaction.user.id, exc)
             message = "❌ Couldn't check that payment right now. Try again in a minute."
@@ -4035,41 +4454,41 @@ class TxClaimModal(ui.Modal, title="Confirm your payment"):
 
 
 class PaymentCardView(ui.View):
-    def __init__(self, token: str):
+    def __init__(self, invoice: dict):
         super().__init__(timeout=None)
-        self.token = token
+        self.invoice_id = invoice["id"]
+        self.network = _inv_network(invoice)
+        self.coin = invoice["token"]
 
-    @ui.button(label="Copy address", style=discord.ButtonStyle.secondary)
-    async def copy_address(self, interaction: discord.Interaction, button: ui.Button):
+        copy_btn = ui.Button(label="Copy address", style=discord.ButtonStyle.secondary)
+        copy_btn.callback = self.copy_address
+        self.add_item(copy_btn)
+        claim_btn = ui.Button(
+            label="I've sent it" if invoice.get("native") else "I sent a different amount",
+            style=discord.ButtonStyle.primary if invoice.get("native") else discord.ButtonStyle.secondary,
+        )
+        claim_btn.callback = self.claim
+        self.add_item(claim_btn)
+        self.add_item(_back_button(self.back))
+
+    async def copy_address(self, interaction: discord.Interaction):
         # On its own line with nothing around it, so a long-press copies it cleanly on mobile.
-        await interaction.response.send_message(CRYPTO_RECEIVE_ADDRESSES[self.token], ephemeral=True)
+        await interaction.response.send_message(CRYPTO_ADDRESSES[(self.network, self.coin)], ephemeral=True)
 
-    @ui.button(label="I sent a different amount", style=discord.ButtonStyle.secondary)
-    async def claim(self, interaction: discord.Interaction, button: ui.Button):
-        await interaction.response.send_modal(TxClaimModal())
+    async def claim(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(TxClaimModal(self.invoice_id, self.network))
+
+    async def back(self, interaction: discord.Interaction):
+        _payment_cards.pop(self.invoice_id, None)
+        await interaction.response.edit_message(embed=build_coin_embed(self.network), view=CoinPickerView(self.network))
 
 
 @bot.tree.command(name="subscribe", description="Subscribe to Veritas Sports")
 @app_commands.guilds(discord.Object(VERITAS_GUILD_ID))
 async def subscribe(interaction: discord.Interaction):
-    description = (
-        f"**${SUB_PRICE_USD} for {SUB_PERIOD_DAYS} days.** Choose how you'd like to pay:\n\n"
-        "**Card (Whop):** after checkout, connect your Discord account on Whop so your sub is linked to you here.\n"
-        f"**Crypto:** about $40 in {CRYPTO_TOKENS_LABEL} on Polygon. Your role is added automatically once the payment lands."
+    await interaction.response.send_message(
+        embed=build_subscribe_embed(interaction.user.id), view=SubscribeView(), ephemeral=True
     )
-    current = active_crypto_sub(interaction.user.id)
-    if current:
-        description += (
-            f"\n\n✅ You're subscribed until <t:{int(_parse_utc(current['expires_at']).timestamp())}:D>. "
-            f"Paying with crypto again adds {SUB_PERIOD_DAYS} days."
-        )
-    embed = discord.Embed(
-        title="Subscribe to Veritas Sports",
-        description=description,
-       
-        color=discord.Color(0x010101),
-    )
-    await interaction.response.send_message(embed=embed, view=SubscribeView(), ephemeral=True)
 
 
 @bot.tree.command(name="grantsub", description="ADMIN ONLY: Give someone a subscription (e.g. a crypto payment that didn't match)")
@@ -4135,8 +4554,9 @@ async def substats(interaction: discord.Interaction):
         embed.add_field(
             name="⚠️ Unmatched Crypto Deposits",
             value="\n".join(
-                f"[{_format_token_amount(u['amount_units'])} {u['token']}](https://polygonscan.com/tx/{u['tx']}) "
-                f"• {_whop_timestamp(u['seen_at'])}"
+                f"[{_format_units(u['amount_units'], u.get('decimals', 6))} {u['token']}]"
+                f"({_explorer_url(u.get('network', 'polygon'), u['tx'])}) "
+                f"• {CRYPTO_NETWORKS[u.get('network', 'polygon')]['name']} • {_whop_timestamp(u['seen_at'])}"
                 for u in reversed(unmatched)
             ),
             inline=False,
@@ -4560,6 +4980,170 @@ async def broadcast_pedro_to_channels(embed: discord.Embed, wallet: str):
                 await channel.send(embed=embed)
             except discord.HTTPException as exc:
                 log.error("Failed to send Pedro alert to channel %s: %s", channel_id, exc)
+
+
+def is_sunshine_wallet(wallet: str) -> bool:
+    return (WALLET_NAMES.get(wallet.lower()) or WALLET_NAMES.get(wallet) or "").lower() == "sunshine"
+
+
+# "token_id:side" -> the bet being built from Sunshine's fills on that outcome.
+_sunshine_bets: dict[str, dict] = {}
+
+
+def sunshine_on_fill(wallet: str, *, token_id: str, side: str, tx_hash: str,
+                     alert_embed: discord.Embed | None = None) -> None:
+    """Called for each of Sunshine's fills. The first alert-sized fill of a bet is
+    posted straight away; later fills only keep the bet open until he stops.
+    Fills too small to alert on don't start a bet, but still count in its total."""
+    if not sunshine_state["active"] or not token_id or not is_sunshine_wallet(wallet):
+        return
+    key = f"{token_id}:{side.upper()}"
+    now = asyncio.get_running_loop().time()
+    bet = _sunshine_bets.get(key)
+    if bet is not None:
+        bet["last_fill"] = now
+        if tx_hash:
+            bet["txs"].add(tx_hash.lower())
+        return
+    if alert_embed is None:
+        return
+    # Registered before any await, so the RPC and REST paths can't both open it.
+    bet = {
+        "wallet": wallet, "token_id": token_id, "side": side.upper(), "last_fill": now,
+        "txs": {tx_hash.lower()} if tx_hash else set(), "message": None,
+    }
+    _sunshine_bets[key] = bet
+    asyncio.create_task(_sunshine_post_first(bet, alert_embed))
+    asyncio.create_task(_sunshine_post_total(key, bet))
+
+
+async def _sunshine_channel() -> discord.abc.Messageable | None:
+    channel = bot.get_channel(SUNSHINE_CHANNEL_ID)
+    if channel is None:
+        try:
+            channel = await bot.fetch_channel(SUNSHINE_CHANNEL_ID)
+        except Exception as exc:
+            log.error("Sunshine channel %s unavailable: %s", SUNSHINE_CHANNEL_ID, exc)
+    return channel
+
+
+async def _sunshine_post_first(bet: dict, alert_embed: discord.Embed) -> None:
+    channel = await _sunshine_channel()
+    if channel is None:
+        return
+    embed = discord.Embed.from_dict(alert_embed.to_dict())
+    embed.set_footer(text="First fill • the full total follows once he's done")
+    try:
+        bet["message"] = await channel.send(embed=embed)
+    except discord.HTTPException as exc:
+        log.error("Failed to post Sunshine first fill: %s", exc)
+
+
+def _sunshine_fills(bet: dict) -> list[dict]:
+    """This bet's fills from Polymarket, oldest first: the run of fills on its
+    outcome with no gap longer than SUNSHINE_QUIET_SECONDS that contains a fill
+    the bot saw live. Includes fills too small to have alerted on."""
+    start = int(datetime.datetime.now(datetime.timezone.utc).timestamp()) - 6 * 3600
+    rows = [
+        r for r in fetch_trades_since(bet["wallet"], start)
+        if str(r.get("token_id")) == bet["token_id"] and str(r.get("side", "")).upper() == bet["side"]
+    ]
+    rows.sort(key=lambda r: int(r["timestamp"]))
+    runs: list[list[dict]] = []
+    for r in rows:
+        if runs and int(r["timestamp"]) - int(runs[-1][-1]["timestamp"]) <= SUNSHINE_QUIET_SECONDS:
+            runs[-1].append(r)
+        else:
+            runs.append([r])
+    for run in reversed(runs):
+        if any((r.get("transaction_hash") or "").lower() in bet["txs"] for r in run):
+            return run
+    return []
+
+
+def build_sunshine_summary(wallet: str, fills: list[dict]) -> discord.Embed:
+    first, last = fills[0], fills[-1]
+    shares = sum(float(r["size"]) for r in fills)
+    usd = sum(float(r.get("usdc_size") or float(r["size"]) * float(r["price"])) for r in fills)
+    avg = usd / shares if shares else 0
+    buy = str(first.get("side", "")).upper() == "BUY"
+    slug = first.get("event_slug") or first.get("slug")
+    url = POLYMARKET_MARKET_URL.format(slug=slug) if slug else "https://polymarket.com"
+    embed = discord.Embed(
+        title="Sunshine Bet Complete",
+        description=(
+            f"[{first.get('title', 'Unknown market')}]({url})\n"
+            f"**{first.get('outcome', '?')}** — {'bought' if buy else 'sold'} "
+            f"{shares:,.1f} shares across {len(fills)} fills"
+        ),
+        color=0x00FF88 if buy else 0xFF4444,
+        timestamp=datetime.datetime.fromtimestamp(int(last["timestamp"]), datetime.timezone.utc),
+    )
+    embed.add_field(name="Odds", value=f"{1 / avg:.2f}x · {avg:.3f}/sh" if avg else "—", inline=True)
+    embed.add_field(name="Stake", value=f"${usd:,.2f}", inline=True)
+    embed.set_footer(text=f"{wallet[:6]}…{wallet[-4:]}")
+    return embed
+
+
+async def _sunshine_post_total(key: str, bet: dict) -> None:
+    loop = asyncio.get_running_loop()
+    while loop.time() - bet["last_fill"] < SUNSHINE_QUIET_SECONDS:
+        await asyncio.sleep(5)
+    _sunshine_bets.pop(key, None)  # any later fill on this outcome starts a new bet
+
+    fills: list[dict] = []
+    for attempt in range(4):
+        try:
+            fills = await loop.run_in_executor(None, _sunshine_fills, bet)
+        except Exception as exc:
+            log.warning("Sunshine total: Polymarket fetch failed: %s", exc)
+            fills = []
+        # Polymarket's API can lag the chain; wait until it has every fill seen live.
+        seen = {(r.get("transaction_hash") or "").lower() for r in fills}
+        if fills and bet["txs"] <= seen:
+            break
+        await asyncio.sleep(15)
+    if len(fills) < 2:
+        return  # a single fill: the first post already says it all
+
+    channel = await _sunshine_channel()
+    if channel is None:
+        return
+    reference = bet["message"].to_reference(fail_if_not_exists=False) if bet["message"] else None
+    try:
+        await channel.send(embed=build_sunshine_summary(bet["wallet"], fills), reference=reference,
+                           mention_author=False)
+    except discord.HTTPException as exc:
+        log.error("Failed to post Sunshine total: %s", exc)
+
+
+class SunshineModal(ui.Modal, title="🔐 Access Required"):
+    passcode = ui.TextInput(label="Enter Passcode", placeholder="••••••", max_length=20, min_length=1)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if self.passcode.value.strip() != SUNSHINE_PASSCODE:
+            return await interaction.response.send_message("❌ Incorrect passcode.", ephemeral=True)
+        data = get_data()
+        active = not data.get("__sunshine_active__", False)
+        data["__sunshine_active__"] = active
+        save_data(data)
+        sunshine_state["active"] = active
+        if active:
+            await interaction.response.send_message(
+                f"🔔 Activated! Sunshine's bets will be posted in <#{SUNSHINE_CHANNEL_ID}>.", ephemeral=True
+            )
+        else:
+            await interaction.response.send_message(
+                f"🔕 Deactivated. Sunshine's bets will no longer post in <#{SUNSHINE_CHANNEL_ID}>.", ephemeral=True
+            )
+
+
+@bot.tree.command(name="sunshine", description="⚙️ Advanced settings")
+@app_commands.guilds(discord.Object(VERITAS_GUILD_ID))
+async def sunshine(interaction: discord.Interaction):
+    if interaction.channel_id != SUNSHINE_CHANNEL_ID:
+        return await interaction.response.send_message("❌ This command cannot be used here.", ephemeral=True)
+    await interaction.response.send_modal(SunshineModal())
 
 
 bot.run(token)

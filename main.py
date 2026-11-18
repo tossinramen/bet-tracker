@@ -1,4 +1,5 @@
 import asyncio
+import collections
 import datetime
 import hashlib
 import io
@@ -198,10 +199,23 @@ MODMAIL_SUPPORT_CHANNEL_ID = 1571631165742252052
 MODMAIL_INBOX_CHANNEL_ID = 1572038988842270771
 MODMAIL_COOLDOWN_SECONDS = 120
 
-# Every new Veritas member gets this role for their first 30 days in the server.
+# Every new Veritas member gets this (Celeste) role free for their first days after verifying.
 JOIN_ROLE_ID = 1571657448396427294
-JOIN_ROLE_DAYS = 30
+JOIN_ROLE_DAYS = 17
 JOIN_ROLE_FILE = "join_roles.json"
+
+# Verification (Veritas): a Verify button in the verify channel gives this role.
+VERIFY_MEMBER_ROLE_ID = 1572536450648383532
+VERIFY_MIN_ACCOUNT_AGE_DAYS = 3
+VERIFY_MAX_FAILS = 3
+VERIFY_LOCKOUT_SECONDS = 600
+
+# Anti-raid: this many joins inside the window turns raid mode on, which pauses
+# verification. Alerts go to the mods' channel.
+RAID_JOIN_THRESHOLD = 10
+RAID_JOIN_WINDOW_SECONDS = 60
+RAID_CALM_MINUTES = 10
+RAID_ALERT_CHANNEL_ID = 1572038988842270771  # #mod-mail
 WHOP_API_KEY: str = os.getenv("WHOP_API_KEY", "").strip()
 
 WHOP_PRODUCT_ID: str = os.getenv("WHOP_PRODUCT_ID", "").strip()
@@ -2189,6 +2203,8 @@ class MyBot(commands.Bot):
             sunshine_state["active"] = bool(data.get("__sunshine_active__"))
             # Lets the buttons on tickets already in #mod-mail keep working after a restart.
             self.add_view(ModMailTicketView())
+            self.add_view(VerifyPanelView())
+            self.add_view(RaidAlertView())
             
             self.tree.on_error = self.on_app_command_error 
             
@@ -2273,6 +2289,7 @@ class MyBot(commands.Bot):
         if not sub_expiry_loop.is_running(): sub_expiry_loop.start()
         if not sunshine_result_loop.is_running(): sunshine_result_loop.start()
         if not join_role_expiry_loop.is_running(): join_role_expiry_loop.start()
+        if not raid_calm_loop.is_running(): raid_calm_loop.start()
 
         seed_wallets = list(TRACKED_WALLETS) + GODMODE_WALLETS + [HADES_WALLET, PEDRO_WALLET]
         for wallet in seed_wallets:
@@ -5437,38 +5454,251 @@ def _save_join_roles(records: dict) -> None:
     os.replace(tmp, JOIN_ROLE_FILE)
 
 
-@bot.listen("on_member_join")
-async def give_join_role(member: discord.Member):
-    """New Veritas members get the join role for JOIN_ROLE_DAYS. The clock starts
-    at their first join, so leaving and rejoining doesn't reset it."""
-    if member.guild.id != VERITAS_GUILD_ID or member.bot:
-        return
+def claim_trial_role(user_id: int) -> bool:
+    """Whether this member should get the free trial role now, recording it if so.
+    It's given at verification, not on join, so an unverified raider never gets
+    access. The clock starts at their first verification, so leaving and
+    rejoining doesn't reset it."""
     now = datetime.datetime.now(datetime.timezone.utc)
     records = _load_join_roles()
-    record = records.get(str(member.id))
+    record = records.get(str(user_id))
     if record is None:
-        record = {
+        records[str(user_id)] = {
             "first_joined": now.isoformat(),
             "expires_at": (now + datetime.timedelta(days=JOIN_ROLE_DAYS)).isoformat(),
             "removed": False,
         }
-        records[str(member.id)] = record
-        _save_join_roles(records)
     elif datetime.datetime.fromisoformat(record["expires_at"]) <= now:
-        return  # already had their 30 days
+        return False  # already had their free days
     else:
-        record["removed"] = False  # rejoined inside the window: give back what's left
-        _save_join_roles(records)
+        record["removed"] = False  # back inside the window: give back what's left
+    _save_join_roles(records)
+    return True
 
+
+# --- Anti-raid ----------------------------------------------------------------
+
+_recent_joins: collections.deque[float] = collections.deque()
+raid_state = {"active": False, "manual": False, "last_hot": 0.0}
+
+
+async def _raid_alert_channel():
+    channel = bot.get_channel(RAID_ALERT_CHANNEL_ID)
+    if channel is None:
+        try:
+            channel = await bot.fetch_channel(RAID_ALERT_CHANNEL_ID)
+        except Exception as exc:
+            log.error("Raid alert channel %s unavailable: %s", RAID_ALERT_CHANNEL_ID, exc)
+    return channel
+
+
+async def start_raid_mode(reason: str, manual: bool = False) -> None:
+    raid_state.update(active=True, manual=manual, last_hot=asyncio.get_running_loop().time())
+    log.warning("Raid mode ON: %s", reason)
+    channel = await _raid_alert_channel()
+    if channel is None:
+        return
+    embed = discord.Embed(
+        title="🚨 Raid Mode On",
+        description=(
+            f"**Why:** {reason}\n\n"
+            "Verification is paused, so new joins stay locked out of every channel.\n"
+            + ("It stays on until someone ends it." if manual else
+               f"It ends by itself after {RAID_CALM_MINUTES} minutes without a join spike.")
+        ),
+        colour=discord.Colour.red(),
+        timestamp=datetime.datetime.now(datetime.timezone.utc),
+    )
     try:
-        await member.add_roles(discord.Object(JOIN_ROLE_ID), reason=f"New member ({JOIN_ROLE_DAYS}-day role)")
+        await channel.send(embed=embed, view=RaidAlertView())
     except discord.HTTPException as exc:
-        log.error("Could not give join role to %s: %s", member.id, exc)
+        log.error("Failed to post raid alert: %s", exc)
+
+
+async def end_raid_mode(by: str) -> None:
+    if not raid_state["active"]:
+        return
+    raid_state.update(active=False, manual=False)
+    log.warning("Raid mode OFF (%s)", by)
+    channel = await _raid_alert_channel()
+    if channel is not None:
+        try:
+            await channel.send(embed=discord.Embed(
+                title="✅ Raid Mode Off",
+                description=f"Ended {by}. Verification is open again.",
+                colour=discord.Colour.green(),
+            ))
+        except discord.HTTPException:
+            pass
+
+
+class RaidAlertView(ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @ui.button(label="End Raid Mode", style=discord.ButtonStyle.danger, custom_id="raid:end")
+    async def end(self, interaction: discord.Interaction, button: ui.Button):
+        if not raid_state["active"]:
+            return await interaction.response.send_message("Raid mode is already off.", ephemeral=True)
+        await interaction.response.send_message("✅ Ending raid mode.", ephemeral=True)
+        await end_raid_mode(f"by {interaction.user.mention}")
+
+
+@bot.listen("on_member_join")
+async def watch_for_raids(member: discord.Member):
+    """Turn raid mode on when joins spike."""
+    if member.guild.id != VERITAS_GUILD_ID or member.bot:
+        return
+    now = asyncio.get_running_loop().time()
+    _recent_joins.append(now)
+    while _recent_joins and now - _recent_joins[0] > RAID_JOIN_WINDOW_SECONDS:
+        _recent_joins.popleft()
+    if len(_recent_joins) >= RAID_JOIN_THRESHOLD:
+        raid_state["last_hot"] = now
+        if not raid_state["active"]:
+            await start_raid_mode(f"{len(_recent_joins)} joins in {RAID_JOIN_WINDOW_SECONDS} seconds")
+
+
+@tasks.loop(minutes=1)
+async def raid_calm_loop() -> None:
+    """End automatic raid mode once joins have been calm for a while."""
+    try:
+        if raid_state["active"] and not raid_state["manual"]:
+            if asyncio.get_running_loop().time() - raid_state["last_hot"] >= RAID_CALM_MINUTES * 60:
+                await end_raid_mode(f"automatically after {RAID_CALM_MINUTES} calm minutes")
+    except Exception as exc:
+        log.error("Raid calm check failed: %s", exc)
+
+
+@bot.tree.command(name="raidmode", description="ADMIN ONLY: Turn raid mode on or off")
+@app_commands.guilds(discord.Object(VERITAS_GUILD_ID))
+@app_commands.default_permissions(administrator=True)
+@app_commands.choices(state=[Choice(name="On", value="on"), Choice(name="Off", value="off")])
+@admin_or_superuser()
+async def raidmode(interaction: discord.Interaction, state: Choice[str]):
+    if state.value == "on":
+        if raid_state["active"]:
+            raid_state["manual"] = True
+            return await interaction.response.send_message(
+                "Raid mode was already on. It now stays on until you turn it off.", ephemeral=True
+            )
+        await interaction.response.send_message("🚨 Raid mode is on. Verification is paused.", ephemeral=True)
+        await start_raid_mode(f"turned on by {interaction.user.mention}", manual=True)
+    else:
+        if not raid_state["active"]:
+            return await interaction.response.send_message("Raid mode is already off.", ephemeral=True)
+        await interaction.response.send_message("✅ Raid mode is off. Verification is open.", ephemeral=True)
+        await end_raid_mode(f"by {interaction.user.mention}")
+
+
+# --- Verification -------------------------------------------------------------
+
+_verify_fails: dict[int, list[float]] = {}
+
+
+def _verify_locked_for(user_id: int) -> int:
+    """Seconds left on a member's lockout after too many wrong answers, or 0."""
+    now = asyncio.get_running_loop().time()
+    fails = [t for t in _verify_fails.get(user_id, []) if now - t < VERIFY_LOCKOUT_SECONDS]
+    _verify_fails[user_id] = fails
+    if len(fails) >= VERIFY_MAX_FAILS:
+        return int(VERIFY_LOCKOUT_SECONDS - (now - fails[0])) + 1
+    return 0
+
+
+def _verify_blocker(member: discord.Member) -> str | None:
+    """Why this member can't verify right now, or None."""
+    if any(r.id == VERIFY_MEMBER_ROLE_ID for r in getattr(member, "roles", [])):
+        return "✅ You're already verified."
+    if raid_state["active"]:
+        return "⏸️ Verification is paused for a few minutes because of unusual activity. Please try again soon."
+    age = datetime.datetime.now(datetime.timezone.utc) - member.created_at
+    if age < datetime.timedelta(days=VERIFY_MIN_ACCOUNT_AGE_DAYS):
+        ready = member.created_at + datetime.timedelta(days=VERIFY_MIN_ACCOUNT_AGE_DAYS)
+        return (
+            f"⏳ Your Discord account is too new to verify. Accounts must be at least "
+            f"{VERIFY_MIN_ACCOUNT_AGE_DAYS} days old; you can verify <t:{int(ready.timestamp())}:R>."
+        )
+    locked = _verify_locked_for(member.id)
+    if locked:
+        return f"⏳ Too many wrong answers. Try again in {math.ceil(locked / 60)} minutes."
+    return None
+
+
+class VerifyModal(ui.Modal, title="Verify"):
+    def __init__(self):
+        super().__init__()
+        self.a, self.b = random.randint(2, 12), random.randint(2, 12)
+        self.answer = ui.TextInput(label=f"What is {self.a} + {self.b}?", placeholder="Your answer", max_length=4)
+        self.add_item(self.answer)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        member = interaction.user
+        blocker = _verify_blocker(member)  # raid mode may have started since the pop-up opened
+        if blocker:
+            return await interaction.response.send_message(blocker, ephemeral=True)
+        if self.answer.value.strip() != str(self.a + self.b):
+            _verify_fails.setdefault(member.id, []).append(asyncio.get_running_loop().time())
+            left = VERIFY_MAX_FAILS - len(_verify_fails[member.id])
+            return await interaction.response.send_message(
+                f"❌ That's not right. Press **Verify** to try a new question ({left} tries left)."
+                if left > 0 else
+                f"❌ That's not right. Too many wrong answers, so try again in {VERIFY_LOCKOUT_SECONDS // 60} minutes.",
+                ephemeral=True,
+            )
+
+        roles = [discord.Object(VERIFY_MEMBER_ROLE_ID)]
+        trial = claim_trial_role(member.id)
+        if trial:
+            roles.append(discord.Object(JOIN_ROLE_ID))
+        try:
+            await member.add_roles(*roles, reason="Passed verification")
+        except discord.HTTPException as exc:
+            log.error("Could not give verified roles to %s: %s", member.id, exc)
+            return await interaction.response.send_message(
+                "❌ Something went wrong giving you access. Please try again in a minute.", ephemeral=True
+            )
+        _verify_fails.pop(member.id, None)
+        await interaction.response.send_message(
+            "✅ You're verified. Welcome to **Veritas Sports**!"
+            + (f" You've also got **{JOIN_ROLE_DAYS} days free** of the trial role." if trial else ""),
+            ephemeral=True,
+        )
+
+
+class VerifyPanelView(ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @ui.button(label="Verify", style=discord.ButtonStyle.success, custom_id="verify:start")
+    async def verify(self, interaction: discord.Interaction, button: ui.Button):
+        blocker = _verify_blocker(interaction.user)
+        if blocker:
+            return await interaction.response.send_message(blocker, ephemeral=True)
+        await interaction.response.send_modal(VerifyModal())
+
+
+@bot.tree.command(name="verifypanel", description="ADMIN ONLY: Post the verification panel in this channel")
+@app_commands.guilds(discord.Object(VERITAS_GUILD_ID))
+@app_commands.default_permissions(administrator=True)
+@admin_or_superuser()
+async def verifypanel(interaction: discord.Interaction):
+    embed = discord.Embed(
+        title="Welcome to Veritas Sports",
+        description=(
+            "Verify to unlock the server.\n\n"
+            "Press **Verify** below and answer the quick question. It takes a few seconds."
+        ),
+        colour=VERITAS_BLACK,
+    )
+    embed.set_footer(text=f"Discord accounts must be at least {VERIFY_MIN_ACCOUNT_AGE_DAYS} days old to verify.")
+    await interaction.response.send_message("✅ Panel posted.", ephemeral=True)
+    await interaction.channel.send(embed=embed, view=VerifyPanelView())
 
 
 @tasks.loop(hours=1)
 async def join_role_expiry_loop() -> None:
-    """Take the join role off members whose 30 days are up."""
+    """Take the join role off members whose free days are up."""
     try:
         now = datetime.datetime.now(datetime.timezone.utc)
         due = [
@@ -5514,9 +5744,9 @@ def build_serverinfo_embeds(guild: discord.Guild) -> list[discord.Embed]:
         inline=False,
     )
     welcome.add_field(
-        name="🎁 30 Days Free",
+        name=f"🎁 {JOIN_ROLE_DAYS} Days Free",
         value=(
-            f"Every new member gets the {trial_role} role **free for {JOIN_ROLE_DAYS} days** from the day they join. "
+            f"Every new member gets the {trial_role} role **free for {JOIN_ROLE_DAYS} days** from the day they verify. "
             f"After that it's removed automatically, so subscribe in {subscribe} to keep access."
         ),
         inline=False,

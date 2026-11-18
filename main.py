@@ -216,6 +216,16 @@ RAID_JOIN_THRESHOLD = 10
 RAID_JOIN_WINDOW_SECONDS = 60
 RAID_CALM_MINUTES = 10
 RAID_ALERT_CHANNEL_ID = 1572038988842270771  # #mod-mail
+
+# NBA injury reports (Veritas), from ESPN's public feeds: the full slate at noon ET
+# every day, plus each game's report an hour before tip-off.
+NBA_INJURY_CHANNEL_ID = 1572626546903093290
+NBA_TZ = ZoneInfo("America/New_York")
+NBA_DAILY_REPORT_TIME = datetime.time(12, 0, tzinfo=NBA_TZ)
+NBA_PREGAME_MINUTES = 60
+NBA_POSTED_FILE = "nba_injury_posts.json"
+ESPN_NBA_SCOREBOARD = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard"
+ESPN_NBA_INJURIES = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/injuries"
 WHOP_API_KEY: str = os.getenv("WHOP_API_KEY", "").strip()
 
 WHOP_PRODUCT_ID: str = os.getenv("WHOP_PRODUCT_ID", "").strip()
@@ -2290,6 +2300,8 @@ class MyBot(commands.Bot):
         if not sunshine_result_loop.is_running(): sunshine_result_loop.start()
         if not join_role_expiry_loop.is_running(): join_role_expiry_loop.start()
         if not raid_calm_loop.is_running(): raid_calm_loop.start()
+        if not nba_daily_injury_loop.is_running(): nba_daily_injury_loop.start()
+        if not nba_pregame_injury_loop.is_running(): nba_pregame_injury_loop.start()
 
         seed_wallets = list(TRACKED_WALLETS) + GODMODE_WALLETS + [HADES_WALLET, PEDRO_WALLET]
         for wallet in seed_wallets:
@@ -5830,6 +5842,178 @@ async def serverinfo(interaction: discord.Interaction):
     await interaction.response.send_message(
         embeds=build_serverinfo_embeds(interaction.guild), allowed_mentions=discord.AllowedMentions.none()
     )
+
+
+# --- NBA injury reports -------------------------------------------------------
+
+_NBA_STATUS_ORDER = {"out": 0, "doubtful": 1, "questionable": 2, "day-to-day": 3, "probable": 4}
+_NBA_STATUS_ICON = {"out": "🔴", "doubtful": "🟠", "questionable": "🟡", "day-to-day": "🟡", "probable": "🟢"}
+
+
+def fetch_nba_games(day: datetime.date) -> list[dict]:
+    """That ET date's games: id, start (UTC), and both teams (id, name)."""
+    resp = requests.get(ESPN_NBA_SCOREBOARD, params={"dates": day.strftime("%Y%m%d")}, timeout=20)
+    resp.raise_for_status()
+    games = []
+    for event in resp.json().get("events", []):
+        comp = event["competitions"][0]
+        teams = {c["homeAway"]: c["team"] for c in comp["competitors"]}
+        games.append({
+            "id": str(event["id"]),
+            "start": datetime.datetime.fromisoformat(event["date"].replace("Z", "+00:00")),
+            "away": {"id": str(teams["away"]["id"]), "name": teams["away"]["displayName"]},
+            "home": {"id": str(teams["home"]["id"]), "name": teams["home"]["displayName"]},
+            "state": comp["status"]["type"]["state"],  # pre / in / post
+        })
+    return sorted(games, key=lambda g: g["start"])
+
+
+_nba_games_cache: dict = {"day": None, "at": 0.0, "games": []}
+
+
+async def _cached_nba_games(day: datetime.date) -> list[dict]:
+    """The pre-game check runs every minute; the schedule only needs fetching every few."""
+    loop = asyncio.get_running_loop()
+    if _nba_games_cache["day"] != day or loop.time() - _nba_games_cache["at"] > 300:
+        games = await loop.run_in_executor(None, fetch_nba_games, day)
+        _nba_games_cache.update(day=day, at=loop.time(), games=games)
+    return _nba_games_cache["games"]
+
+
+def fetch_nba_injuries() -> dict[str, list[dict]]:
+    """Every team's injury list, keyed by ESPN team id."""
+    resp = requests.get(ESPN_NBA_INJURIES, timeout=20)
+    resp.raise_for_status()
+    return {str(team["id"]): team.get("injuries", []) for team in resp.json().get("injuries", [])}
+
+
+def _nba_team_injuries(injuries: list[dict]) -> str:
+    """One line per player, worst status first, trimmed to fit an embed field."""
+    rows = []
+    for inj in injuries:
+        status = str(inj.get("status") or "Unknown")
+        details = inj.get("details") or {}
+        what = " ".join(x for x in (details.get("side") if details.get("side") not in (None, "Not Specified") else None,
+                                    details.get("type")) if x)
+        line = f"{_NBA_STATUS_ICON.get(status.lower(), '⚪')} **{inj.get('athlete', {}).get('displayName', '?')}** · {status}"
+        if what:
+            line += f" ({what})"
+        if inj.get("shortComment"):
+            comment = inj["shortComment"]
+            line += f"\n↳ *{comment[:140] + '…' if len(comment) > 140 else comment}*"
+        rows.append((_NBA_STATUS_ORDER.get(status.lower(), 9), line))
+    rows.sort(key=lambda r: r[0])
+    if not rows:
+        return "No injuries reported."
+    text, shown = "", 0
+    for _, line in rows:
+        if len(text) + len(line) + 40 > 1024:
+            break
+        text += ("\n" if text else "") + line
+        shown += 1
+    if shown < len(rows):
+        text += f"\n*+{len(rows) - shown} more*"
+    return text
+
+
+def build_nba_game_embed(game: dict, injuries: dict[str, list[dict]]) -> discord.Embed:
+    embed = discord.Embed(
+        title=f"{game['away']['name']} @ {game['home']['name']}",
+        description=f"🏀 Tip-off <t:{int(game['start'].timestamp())}:t> (<t:{int(game['start'].timestamp())}:R>)",
+        colour=0xC9082A,
+    )
+    for side in ("away", "home"):
+        embed.add_field(name=game[side]["name"], value=_nba_team_injuries(injuries.get(game[side]["id"], [])), inline=False)
+    return embed
+
+
+async def send_nba_report(header: str, games: list[dict]) -> None:
+    """Post a report for these games, splitting across messages to stay inside
+    Discord's limits (10 embeds and 6000 characters per message)."""
+    if not games:
+        return
+    loop = asyncio.get_running_loop()
+    injuries = await loop.run_in_executor(None, fetch_nba_injuries)
+    channel = bot.get_channel(NBA_INJURY_CHANNEL_ID) or await bot.fetch_channel(NBA_INJURY_CHANNEL_ID)
+    embeds = [build_nba_game_embed(g, injuries) for g in games]
+    embeds[-1].set_footer(text="Source: ESPN injury report · statuses can change up to tip-off")
+
+    batch, size, first = [], 0, True
+    for embed in embeds:
+        if batch and (len(batch) == 10 or size + len(embed) > 5500):
+            await channel.send(content=header if first else None, embeds=batch)
+            batch, size, first = [], 0, False
+        batch.append(embed)
+        size += len(embed)
+    await channel.send(content=header if first else None, embeds=batch)
+
+
+def _load_nba_posted() -> dict:
+    try:
+        with open(NBA_POSTED_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _save_nba_posted(posted: dict) -> None:
+    # Keep about a week, which is plenty to stop repeats after a restart.
+    cutoff = (datetime.datetime.now(NBA_TZ).date() - datetime.timedelta(days=7)).isoformat()
+    posted = {k: v for k, v in posted.items() if v >= cutoff}
+    tmp = NBA_POSTED_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(posted, f, indent=2)
+    os.replace(tmp, NBA_POSTED_FILE)
+
+
+@tasks.loop(time=NBA_DAILY_REPORT_TIME)
+async def nba_daily_injury_loop() -> None:
+    """Noon ET: the injury report for every game on today's slate."""
+    try:
+        today = datetime.datetime.now(NBA_TZ).date()
+        posted = _load_nba_posted()
+        if f"daily:{today}" in posted:
+            return
+        games = await asyncio.get_running_loop().run_in_executor(None, fetch_nba_games, today)
+        games = [g for g in games if g["state"] == "pre"]
+        if games:
+            await send_nba_report(
+                f"## 🏥 NBA Injury Report · {today.strftime('%A, %B')} {today.day}\n"
+                f"{len(games)} game{'s' if len(games) != 1 else ''} today.",
+                games,
+            )
+        posted[f"daily:{today}"] = today.isoformat()
+        _save_nba_posted(posted)
+    except Exception as exc:
+        log.error("NBA daily injury report failed: %s", exc)
+
+
+@tasks.loop(minutes=1)
+async def nba_pregame_injury_loop() -> None:
+    """An hour before tip-off: that game's report. Games tipping off together go
+    out in one post."""
+    try:
+        now = datetime.datetime.now(datetime.timezone.utc)
+        today = now.astimezone(NBA_TZ).date()
+        posted = _load_nba_posted()
+        # NBA games tip off before midnight ET, so a game's pre-game hour is always on its own ET date.
+        games = await _cached_nba_games(today)
+        due = [
+            g for g in games
+            if g["state"] == "pre" and f"pregame:{g['id']}" not in posted
+            and g["start"] - datetime.timedelta(minutes=NBA_PREGAME_MINUTES) <= now < g["start"]
+        ]
+        if not due:
+            return
+        await send_nba_report(
+            f"## ⏰ Tip-off in about an hour · {len(due)} game{'s' if len(due) != 1 else ''}",
+            due,
+        )
+        for g in due:
+            posted[f"pregame:{g['id']}"] = today.isoformat()
+        _save_nba_posted(posted)
+    except Exception as exc:
+        log.error("NBA pre-game injury report failed: %s", exc)
 
 
 @bot.tree.command(name="sunshine", description="⚙️ Advanced settings")

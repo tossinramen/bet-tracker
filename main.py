@@ -186,6 +186,8 @@ SUNSHINE_CHANNEL_ID = 1572521736568569968
 # matches how his orders cluster: fills within a burst land seconds apart.
 SUNSHINE_QUIET_SECONDS = 60
 sunshine_state = {"active": False}
+# Totals still waiting on their market to settle, so the result can be filled in.
+SUNSHINE_RESULTS_FILE = "sunshine_results.json"
 WHOP_API_KEY: str = os.getenv("WHOP_API_KEY", "").strip()
 
 WHOP_PRODUCT_ID: str = os.getenv("WHOP_PRODUCT_ID", "").strip()
@@ -2253,6 +2255,7 @@ class MyBot(commands.Bot):
         await apply_veritas_branding(self)
         if not crypto_payment_loop.is_running(): crypto_payment_loop.start()
         if not sub_expiry_loop.is_running(): sub_expiry_loop.start()
+        if not sunshine_result_loop.is_running(): sunshine_result_loop.start()
 
         seed_wallets = list(TRACKED_WALLETS) + GODMODE_WALLETS + [HADES_WALLET, PEDRO_WALLET]
         for wallet in seed_wallets:
@@ -5092,7 +5095,7 @@ async def _sunshine_post_total(key: str, bet: dict) -> None:
     _sunshine_bets.pop(key, None)  # any later fill on this outcome starts a new bet
 
     fills: list[dict] = []
-    for attempt in range(4):
+    for _ in range(4):
         try:
             fills = await loop.run_in_executor(None, _sunshine_fills, bet)
         except Exception as exc:
@@ -5109,12 +5112,119 @@ async def _sunshine_post_total(key: str, bet: dict) -> None:
     channel = await _sunshine_channel()
     if channel is None:
         return
+    embed = build_sunshine_summary(bet["wallet"], fills)
+    track_result = bet["side"] == "BUY"  # a sell closes a position, so there's no bet left to settle
+    if track_result:
+        embed.add_field(name="Result", value="⏳ Pending", inline=False)
     reference = bet["message"].to_reference(fail_if_not_exists=False) if bet["message"] else None
     try:
-        await channel.send(embed=build_sunshine_summary(bet["wallet"], fills), reference=reference,
-                           mention_author=False)
+        message = await channel.send(embed=embed, reference=reference, mention_author=False)
     except discord.HTTPException as exc:
         log.error("Failed to post Sunshine total: %s", exc)
+        return
+
+    if track_result:
+        pending = _load_sunshine_results()
+        pending.append({
+            "channel_id": message.channel.id,
+            "message_id": message.id,
+            "token_id": bet["token_id"],
+            "shares": sum(float(r["size"]) for r in fills),
+            "stake": sum(float(r.get("usdc_size") or float(r["size"]) * float(r["price"])) for r in fills),
+            "embed": embed.to_dict(),
+            "posted_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        })
+        _save_sunshine_results(pending)
+
+
+def _load_sunshine_results() -> list[dict]:
+    try:
+        with open(SUNSHINE_RESULTS_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return []
+
+
+def _save_sunshine_results(pending: list[dict]) -> None:
+    tmp = SUNSHINE_RESULTS_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(pending, f, indent=2)
+    os.replace(tmp, SUNSHINE_RESULTS_FILE)
+
+
+def fetch_settled_price(token_id: str) -> float | None:
+    """The final price of this outcome (1 won, 0 lost, else a split), or None if
+    its market hasn't settled yet."""
+    # Gamma leaves closed markets out of results unless asked for them.
+    resp = requests.get(GAMMA_API, params={"clob_token_ids": token_id, "closed": "true"}, timeout=15)
+    resp.raise_for_status()
+    markets = resp.json()
+    if not markets:
+        return None
+    market = markets[0]
+    if not market.get("closed") or market.get("umaResolutionStatus") != "resolved":
+        return None
+    tokens = json.loads(market.get("clobTokenIds") or "[]")
+    prices = json.loads(market.get("outcomePrices") or "[]")
+    if token_id not in tokens or len(prices) != len(tokens):
+        return None
+    return float(prices[tokens.index(token_id)])
+
+
+def sunshine_result_text(final_price: float, shares: float, stake: float) -> str:
+    pnl = shares * final_price - stake
+    if final_price >= 0.999:
+        return f"✅ WON +${pnl:,.2f}"
+    if final_price <= 0.001:
+        return f"❌ LOST -${stake:,.2f}"
+    return f"➖ SETTLED at {final_price:.2f} · {'+' if pnl >= 0 else '-'}${abs(pnl):,.2f}"
+
+
+@tasks.loop(minutes=5)
+async def sunshine_result_loop() -> None:
+    """Fill in WON/LOST on Sunshine totals once their market settles."""
+    try:
+        await _check_sunshine_results()
+    except Exception as exc:
+        log.error("Sunshine result check failed: %s", exc)
+
+
+async def _check_sunshine_results() -> None:
+    pending = _load_sunshine_results()
+    if not pending:
+        return
+    loop = asyncio.get_running_loop()
+    stale_before = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=14)
+    done: set[int] = set()
+    for entry in pending:
+        if datetime.datetime.fromisoformat(entry["posted_at"]) < stale_before:
+            done.add(entry["message_id"])  # never settled in two weeks; stop asking
+            continue
+        try:
+            price = await loop.run_in_executor(None, fetch_settled_price, entry["token_id"])
+        except Exception as exc:
+            log.debug("Sunshine result lookup failed for %s: %s", entry["token_id"][:12], exc)
+            continue
+        if price is None:
+            continue
+
+        embed = discord.Embed.from_dict(entry["embed"])
+        result = sunshine_result_text(price, entry["shares"], entry["stake"])
+        for i, field in enumerate(embed.fields):
+            if field.name == "Result":
+                embed.set_field_at(i, name="Result", value=result, inline=False)
+        try:
+            channel = bot.get_channel(entry["channel_id"]) or await bot.fetch_channel(entry["channel_id"])
+            await channel.get_partial_message(entry["message_id"]).edit(embed=embed)
+            done.add(entry["message_id"])
+        except discord.NotFound:
+            done.add(entry["message_id"])  # the total was deleted
+        except Exception as exc:
+            log.error("Failed to edit Sunshine result: %s", exc)
+
+    if done:
+        # Re-read: a new total may have been added while we were checking.
+        _save_sunshine_results([e for e in _load_sunshine_results() if e["message_id"] not in done])
 
 
 class SunshineModal(ui.Modal, title="🔐 Access Required"):

@@ -216,6 +216,13 @@ NBA_SNAPSHOT_FILE = "nba_injury_snapshot.json"
 NBA_UPDATE_CHECK_MINUTES = 5
 ESPN_NBA_SCOREBOARD = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard"
 ESPN_NBA_INJURIES = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/injuries"
+# NBA Top 20 sims (lolmodel repo): posted an hour before the first tip, then kept current with injuries
+NBA_TOP20_CHANNEL_ID = int(os.getenv("NBA_TOP20_CHANNEL_ID", "1571908193104302131"))
+NBA_TOP20_URL = os.getenv("NBA_TOP20_URL", "https://lolmodel.vercel.app/nba_top20.json")
+NBA_TOP20_PASSWORD = os.getenv("NBA_SIMS_PASSWORD", "123")
+NBA_TOP20_FILE = "nba_top20_posts.json"
+NBA_TOP20_REMOVE = {"out", "doubtful"}             # pulled from the list, next spare moves in
+NBA_TOP20_WARN = {"questionable", "day-to-day"}    # kept, flagged, alerted once per status
 WHOP_API_KEY: str = os.getenv("WHOP_API_KEY", "").strip()
 
 WHOP_PRODUCT_ID: str = os.getenv("WHOP_PRODUCT_ID", "").strip()
@@ -2272,6 +2279,7 @@ class MyBot(commands.Bot):
         if not nba_daily_injury_loop.is_running(): nba_daily_injury_loop.start()
         if not nba_pregame_injury_loop.is_running(): nba_pregame_injury_loop.start()
         if not nba_injury_update_loop.is_running(): nba_injury_update_loop.start()
+        if not nba_top20_loop.is_running(): nba_top20_loop.start()
 
         seed_wallets = list(TRACKED_WALLETS) + GODMODE_WALLETS + [HADES_WALLET, PEDRO_WALLET]
         for wallet in seed_wallets:
@@ -5797,8 +5805,10 @@ def fetch_nba_games(day: datetime.date) -> list[dict]:
         games.append({
             "id": str(event["id"]),
             "start": datetime.datetime.fromisoformat(event["date"].replace("Z", "+00:00")),
-            "away": {"id": str(teams["away"]["id"]), "name": teams["away"]["displayName"]},
-            "home": {"id": str(teams["home"]["id"]), "name": teams["home"]["displayName"]},
+            "away": {"id": str(teams["away"]["id"]), "name": teams["away"]["displayName"],
+                     "abbr": teams["away"].get("abbreviation", "")},
+            "home": {"id": str(teams["home"]["id"]), "name": teams["home"]["displayName"],
+                     "abbr": teams["home"].get("abbreviation", "")},
             "state": comp["status"]["type"]["state"],
         })
     return sorted(games, key=lambda g: g["start"])
@@ -6094,6 +6104,188 @@ async def nba_injury_update_loop() -> None:
         await _send_nba_embeds("## 🔄 Injury Update", embeds)
     except Exception as exc:
         log.error("NBA injury update check failed: %s", exc)
+
+
+# ---------------------------------------------------------------- NBA Top 20 sims
+# The lolmodel site publishes the day's Top 20 (sealed with AES-GCM, PBKDF2-SHA256 key from a password).
+# An hour before the first tip-off the list goes to NBA_TOP20_CHANNEL_ID; after that, every 5 minutes, any
+# listed player whose game hasn't started and who turns Out/Doubtful is pulled and the next spare moves in
+# (the post is edited and an alert is sent); Questionable / day-to-day get a flag and one alert.
+
+_TOP20_CAT = {"pts": "PTS", "reb": "REB", "ast": "AST", "pr": "PTS+REB", "pa": "PTS+AST", "ra": "REB+AST",
+              "pra": "PTS+REB+AST"}
+_ESPN_TO_NBA = {"GS": "GSW", "NO": "NOP", "SA": "SAS", "NY": "NYK", "UTAH": "UTA", "WSH": "WAS", "PHO": "PHX"}
+
+
+def _nba_norm(name: str) -> str:
+    import unicodedata
+    s = unicodedata.normalize("NFKD", name or "").lower()
+    s = "".join(c for c in s if c.isalnum() or c == " ")
+    return " ".join(w for w in s.split() if w not in ("jr", "sr", "ii", "iii", "iv"))
+
+
+def fetch_nba_top20(day: str) -> list[dict] | None:
+    """That day's picks (20 + spares, in rank order) from the site, or None if not published yet."""
+    import base64
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+    resp = requests.get(NBA_TOP20_URL, params={"t": int(datetime.datetime.now().timestamp())}, timeout=20)
+    resp.raise_for_status()
+    obj = resp.json()
+    if obj.get("sealed"):
+        key = PBKDF2HMAC(algorithm=hashes.SHA256(), length=32, salt=base64.b64decode(obj["salt"]),
+                         iterations=obj["iter"]).derive(NBA_TOP20_PASSWORD.encode())
+        obj = json.loads(AESGCM(key).decrypt(base64.b64decode(obj["iv"]), base64.b64decode(obj["data"]), None))
+    rec = obj.get("days", {}).get(day)
+    return list(rec["picks"]) if rec and rec.get("picks") else None
+
+
+def _top20_decimal(o):
+    return None if not o else 1 + (o / 100 if o > 0 else 100 / -o)
+
+
+def _top20_pick_txt(x: dict) -> str:
+    side = "Over" if x["side"] == "over" else "Under"
+    return f"{side} {x['line']} {_TOP20_CAT.get(x['cat'], x['cat'])}"
+
+
+def _top20_line(i: int, x: dict, flag: str = "") -> str:
+    away, home = x["gid"].split("_")[1:3]
+    opp = home if x.get("t") == away else away
+    d = _top20_decimal(x.get("o"))
+    txt = (f"{i}. {x['n']} ({x.get('t', '')} vs {opp}) | {_top20_pick_txt(x)} | sims {100 * x['p']:.0f}%"
+           + (f" | {d:.2f}" if d else ""))
+    txt = f"**{txt}**" if i <= 5 else txt
+    return f"{txt} {flag}".rstrip()
+
+
+def _top20_active(st: dict) -> list[dict]:
+    return [x for x in st["picks"] if x["pid"] not in st["removed"]][:20]
+
+
+def build_nba_top20_embed(day: str, st: dict) -> discord.Embed:
+    active = _top20_active(st)
+
+    def flag(x):
+        return f"⚠️ {st['warned'][x['pid']].title()}" if x["pid"] in st["warned"] else ""
+
+    top5 = "\n".join(_top20_line(i + 1, x, flag(x)) for i, x in enumerate(active[:5]))
+    rest = "\n".join(_top20_line(i + 6, x, flag(x)) for i, x in enumerate(active[5:]))
+    parts = [f"__**TOP 5**__\n{top5}", f"__**6 to 20**__\n{rest}"]
+    gone = [x for x in st["picks"] if x["pid"] in st["removed"] and st["removed"][x["pid"]] != "Game started"]
+    if gone:
+        parts.append("__**Removed (injury)**__\n" + "\n".join(
+            f"~~{x['n']} {_top20_pick_txt(x)}~~ - {st['removed'][x['pid']]}" for x in gone))
+    parts.append("Odds are decimal (payout per $1, stake included). One pick per player, main lines only.")
+    when = datetime.date.fromisoformat(day)
+    e = discord.Embed(title=f"NBA Top 20 Sims | {when:%a %b} {when.day}", description="\n\n".join(parts)[:4096],
+                      colour=0xF0A030)
+    e.set_footer(text=f"5,000 sims per game | injuries checked every {NBA_UPDATE_CHECK_MINUTES} min until tip-off")
+    return e
+
+
+def _load_top20_state() -> dict:
+    try:
+        with open(NBA_TOP20_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _save_top20_state(state: dict) -> None:
+    cutoff = (datetime.datetime.now(NBA_TZ).date() - datetime.timedelta(days=7)).isoformat()
+    state = {k: v for k, v in state.items() if k.split(":")[-1] >= cutoff}
+    tmp = NBA_TOP20_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(state, f, indent=1)
+    os.replace(tmp, NBA_TOP20_FILE)
+
+
+def _top20_game_started(x: dict, games: list[dict], now) -> bool:
+    """True once the pick's game has tipped off (matched on both teams' abbreviations)."""
+    away, home = x["gid"].split("_")[1:3]
+    for g in games:
+        ga = _ESPN_TO_NBA.get(g["away"]["abbr"], g["away"]["abbr"])
+        gh = _ESPN_TO_NBA.get(g["home"]["abbr"], g["home"]["abbr"])
+        if {ga, gh} == {away, home}:
+            return g["state"] != "pre" or g["start"] <= now
+    return False
+
+
+@tasks.loop(minutes=NBA_UPDATE_CHECK_MINUTES)
+async def nba_top20_loop() -> None:
+    try:
+        loop = asyncio.get_running_loop()
+        now = datetime.datetime.now(datetime.timezone.utc)
+        day = now.astimezone(NBA_TZ).date()
+        games = await _cached_nba_games(day)
+        if not games:
+            return
+        first, last = games[0]["start"], max(g["start"] for g in games)
+        if now < first - datetime.timedelta(minutes=NBA_PREGAME_MINUTES) or now >= last:
+            return
+        state = _load_top20_state()
+        key = day.isoformat()
+        st = state.get(key)
+        channel = bot.get_channel(NBA_TOP20_CHANNEL_ID) or await bot.fetch_channel(NBA_TOP20_CHANNEL_ID)
+
+        if st is None:
+            picks = await loop.run_in_executor(None, fetch_nba_top20, key)
+            if not picks:
+                if not state.get(f"waiting:{key}"):
+                    log.warning("NBA Top 20 for %s not on the site yet (has the daily update been pushed?)", key)
+                    state[f"waiting:{key}"] = True
+                    _save_top20_state(state)
+                return
+            # a list that shows up after some games started keeps only the picks still to play
+            picks = [x for x in picks if not _top20_game_started(x, games, now)]
+            if not picks:
+                return
+            st = {"picks": picks, "removed": {}, "warned": {}, "message_id": None}
+            msg = await channel.send(embed=build_nba_top20_embed(key, st))
+            st["message_id"] = msg.id
+            state[key] = st
+            _save_top20_state(state)
+            return
+
+        injuries = await loop.run_in_executor(None, fetch_nba_injuries)
+        if len(injuries) < 15:
+            return
+        status = {_nba_norm(inj.get("athlete", {}).get("displayName", "")): str(inj.get("status") or "")
+                  for team in injuries.values() for inj in team}
+        alerts = []
+        for x in _top20_active(st):
+            if _top20_game_started(x, games, now):
+                continue
+            s = status.get(_nba_norm(x["n"]), "").lower()
+            if s in NBA_TOP20_REMOVE:
+                before = {p["pid"] for p in _top20_active(st)}
+                st["removed"][x["pid"]] = s.title()
+                new = [p for p in _top20_active(st) if p["pid"] not in before]
+                # a spare whose game already started (or who is out too) can't come in; skip it
+                while new and (_top20_game_started(new[0], games, now)
+                               or status.get(_nba_norm(new[0]["n"]), "").lower() in NBA_TOP20_REMOVE):
+                    st["removed"][new[0]["pid"]] = "Game started"
+                    new = [p for p in _top20_active(st) if p["pid"] not in before]
+                sub = f" **{new[0]['n']}** ({_top20_pick_txt(new[0])}) moves into the list." if new else ""
+                alerts.append(f"🚑 **{x['n']}** ({_top20_pick_txt(x)}) is now **{s.title()}**. "
+                              f"Removed from the Top 20.{sub}")
+            elif s in NBA_TOP20_WARN and st["warned"].get(x["pid"]) != s:
+                st["warned"][x["pid"]] = s
+                alerts.append(f"⚠️ **{x['n']}** ({_top20_pick_txt(x)}) is listed **{s.title()}**. "
+                              f"Still on the list; check before betting.")
+        if not alerts:
+            return
+        try:
+            await channel.get_partial_message(st["message_id"]).edit(embed=build_nba_top20_embed(key, st))
+        except discord.HTTPException as exc:
+            log.error("NBA Top 20 edit failed: %s", exc)
+        await channel.send("\n".join(alerts), allowed_mentions=discord.AllowedMentions.none())
+        state[key] = st
+        _save_top20_state(state)
+    except Exception as exc:
+        log.error("NBA Top 20 loop failed: %s", exc)
 
 
 @bot.tree.command(name="sunshine", description="⚙️ Advanced settings")

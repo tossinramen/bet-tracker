@@ -48,9 +48,6 @@ POLL_INTERVAL: float = 2.0
 
 intents = discord.Intents.default()
 intents.reactions = True
-# Privileged: needed for on_member_join (the Veritas join role). It must also be
-# switched on under Bot → "Server Members Intent" in the Developer Portal, or the
-# bot is refused at login.
 intents.members = True
 
 
@@ -104,7 +101,7 @@ for _entry in _wallet_names_raw.split(","):
         WALLET_NAMES[_addr] = _name
         WALLET_NAMES[_addr.lower()] = _name
 
-POLYMARKET_API = "https://data-api.polymarket.com/v2/activity"  # v1 was retired (HTTP 410)
+POLYMARKET_API = "https://data-api.polymarket.com/v2/activity"  
 POLYMARKET_MARKET_URL = "https://polymarket.com/event/{slug}"
 GAMMA_API = "https://gamma-api.polymarket.com/markets"
 WHALE_TRACK_FILE = "whale-track.json"
@@ -145,7 +142,7 @@ _token_id_cache: dict[str, dict] = {}
 rpc_scheduled_alerts: set[str] = set()     
 alerted_wallet_txs: set[str] = set()       
 rpc_alerted_txs: set[str] = set()          
-# Sunshine and karlanthonytowns both feed the /secret DM list and nothing else.
+
 SECRET_PASSCODE: str = os.getenv("SECRET_PASSCODE", "6969")
 secret_subscribers: set[int] = set()
 
@@ -183,47 +180,40 @@ VERITAS_AVATAR_PATHS = (
 )
 VERITAS_WHOP_URL = "https://whop.com/vespera-sports/subscription-to-vespera-sports/"
 
-# Sunshine's bets, posted to one Veritas channel once /sunshine is switched on there:
-# the first fill straight away, then one total when he stops buying that outcome.
+
 SUNSHINE_PASSCODE: str = os.getenv("SUNSHINE_PASSCODE", "sunny")
 SUNSHINE_CHANNEL_ID = 1572521736568569968
-# A bet is finished once this long passes with no new fill on that outcome. 60s
-# matches how his orders cluster: fills within a burst land seconds apart.
+
 SUNSHINE_QUIET_SECONDS = 60
 sunshine_state = {"active": False}
-# Totals still waiting on their market to settle, so the result can be filled in.
+
 SUNSHINE_RESULTS_FILE = "sunshine_results.json"
 
-# Mod mail (Veritas): /ticket in #support sends a private ticket to #mod-mail.
 MODMAIL_SUPPORT_CHANNEL_ID = 1571631165742252052
 MODMAIL_INBOX_CHANNEL_ID = 1572038988842270771
 MODMAIL_COOLDOWN_SECONDS = 120
 
-# Every new Veritas member gets this (Celeste) role free for their first days after verifying.
 JOIN_ROLE_ID = 1571657448396427294
 JOIN_ROLE_DAYS = 17
 JOIN_ROLE_FILE = "join_roles.json"
 
-# Verification (Veritas): a Verify button in the verify channel gives this role.
 VERIFY_MEMBER_ROLE_ID = 1572536450648383532
 VERIFY_MIN_ACCOUNT_AGE_DAYS = 3
 VERIFY_MAX_FAILS = 3
 VERIFY_LOCKOUT_SECONDS = 600
 
-# Anti-raid: this many joins inside the window turns raid mode on, which pauses
-# verification. Alerts go to the mods' channel.
 RAID_JOIN_THRESHOLD = 10
 RAID_JOIN_WINDOW_SECONDS = 60
 RAID_CALM_MINUTES = 10
-RAID_ALERT_CHANNEL_ID = 1572038988842270771  # #mod-mail
+RAID_ALERT_CHANNEL_ID = 1572038988842270771
 
-# NBA injury reports (Veritas), from ESPN's public feeds: the full slate at noon ET
-# every day, plus each game's report an hour before tip-off.
 NBA_INJURY_CHANNEL_ID = 1572626546903093290
 NBA_TZ = ZoneInfo("America/New_York")
 NBA_DAILY_REPORT_TIME = datetime.time(12, 0, tzinfo=NBA_TZ)
 NBA_PREGAME_MINUTES = 60
 NBA_POSTED_FILE = "nba_injury_posts.json"
+NBA_SNAPSHOT_FILE = "nba_injury_snapshot.json"
+NBA_UPDATE_CHECK_MINUTES = 5
 ESPN_NBA_SCOREBOARD = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard"
 ESPN_NBA_INJURIES = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/injuries"
 WHOP_API_KEY: str = os.getenv("WHOP_API_KEY", "").strip()
@@ -240,19 +230,11 @@ CRYPTO_INVOICE_MINUTES = 60
 
 CRYPTO_LATE_GRACE_HOURS = 24
 
-# Each stablecoin request is a whole-cent amount in this range that no other open
-# request on that network and coin is using, so it's easy to type but still
-# identifies the payer.
 CRYPTO_AMOUNT_MIN_CENTS = 3990
 CRYPTO_AMOUNT_MAX_CENTS = 4100
-# A stablecoin payment claimed by transaction ID must be at least this.
 CRYPTO_MIN_CLAIM_CENTS = 3900
-# A native-coin payment must be at least this share of the quote, so an exchange
-# taking its withdrawal fee out of the amount still counts.
 CRYPTO_NATIVE_MIN_RATIO = 0.97
 
-# tokens: symbol -> (contract or mint, decimals). native: (symbol, decimals, CoinGecko id).
-# Decimals were checked on-chain; BSC's USDT/USDC really are 18, the rest 6.
 CRYPTO_NETWORKS: dict[str, dict] = {
     "polygon": {
         "name": "Polygon", "kind": "evm", "block_time": 2, "confirmations": 5,
@@ -301,12 +283,10 @@ CRYPTO_NETWORKS: dict[str, dict] = {
 def _crypto_address_env(network: str, coin: str) -> str:
     value = os.getenv(f"CRYPTO_{network.upper()}_{coin}_ADDRESS", "").strip()
     if not value and network == "polygon" and coin in ("USDT", "USDC"):
-        value = os.getenv(f"CRYPTO_{coin}_ADDRESS", "").strip()  # names from before multi-network
+        value = os.getenv(f"CRYPTO_{coin}_ADDRESS", "").strip()
     return value
 
 
-# (network, coin) -> receive address, in its original case for display. Every coin
-# has its own address, and a payment only counts if that coin went to that address.
 CRYPTO_ADDRESSES: dict[tuple[str, str], str] = {
     (net, coin): addr
     for net, cfg in CRYPTO_NETWORKS.items()
@@ -383,16 +363,11 @@ def get_guild_tz(guild_id: int | str) -> ZoneInfo:
         return ZoneInfo("America/New_York")
 
 
-# ---------------------------- Private bettor ----------------------------
-# One bettor's activity is hidden from the server. Only the exempt user, or a
-# holder of the viewer role in the one guild that grants it, may see their bets
-# or tail them.
 PRIVATE_BETTOR_ID = 224917767474642946
 PRIVATE_ROLE_GUILD_ID = 1432450864974532892
 PRIVATE_VIEWER_ROLE_ID = 1533407444062175352
 PRIVATE_BET_CHANNEL_ID = 1543350318945800293
 
-# Unrestricted on every command, privileged or not.
 SUPERUSER_ID = 213114196060143618
 
 PRIVATE_DENIED = "🔒 That bettor's activity is private."
@@ -468,8 +443,6 @@ SETTLE_EMOJI = {
     "Cashed Out": "💰",
 }
 
-# Cap on remembered tail DMs. Entries are dropped when a bet is deleted, but a
-# wiped history can orphan some, so the oldest fall off rather than grow forever.
 TAIL_DM_MEMORY = 1000
 
 
@@ -529,7 +502,6 @@ async def mirror_settle_reaction(bet_id: str, status: str | None) -> None:
         dm = bot.get_partial_messageable(channel_id, type=discord.ChannelType.private)
         message = dm.get_partial_message(message_id)
 
-        # A bot can only pull its own reaction off a DM, which is all we ever add.
         if previous:
             try:
                 await message.remove_reaction(previous, bot.user)
@@ -1021,7 +993,6 @@ def fetch_trades_since(wallet: str, start_ts: int, max_pages: int = 5) -> list[d
     rows: list[dict] = []
     cursor = None
     for _ in range(max_pages):
-        # v2 pages by cursor only, and the same filters must be resent on every page.
         params = {"user": wallet, "type": "TRADE", "start": start_ts, "limit": 500}
         if cursor:
             params["cursor"] = cursor
@@ -1093,7 +1064,7 @@ def build_poly_embed(wallet: str, trade: dict) -> discord.Embed:
 
     try:
         if isinstance(ts_raw, (int, float)) or str(ts_raw).isdigit():
-            dt = datetime.datetime.fromtimestamp(int(ts_raw), datetime.timezone.utc)  # v2 uses epoch seconds
+            dt = datetime.datetime.fromtimestamp(int(ts_raw), datetime.timezone.utc)
         else:
             dt = datetime.datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
         ts_display = dt.strftime("%Y-%m-%d %H:%M:%S UTC")
@@ -1163,7 +1134,6 @@ async def rpc_notify(
 
     rpc_alerted_txs.add(tx_hash)
     log.info("⚡ RPC instant alert — %s | %s %s @ %.4f ($%.2f)", whale_name, side, outcome or title[:30], price, usd_value)
-    # Before the DMs below, so the Veritas channel isn't held up by them.
     sunshine_on_fill(wallet, token_id=trade_info.get("token_id", ""), side=side, tx_hash=tx_hash, alert_embed=embed)
 
    
@@ -2211,7 +2181,6 @@ class MyBot(commands.Bot):
             for uid in data.get("__pedropoly__", []):
                 pedro_subscribers.add(int(uid))
             sunshine_state["active"] = bool(data.get("__sunshine_active__"))
-            # Lets the buttons on tickets already in #mod-mail keep working after a restart.
             self.add_view(ModMailTicketView())
             self.add_view(VerifyPanelView())
             self.add_view(RaidAlertView())
@@ -2302,6 +2271,7 @@ class MyBot(commands.Bot):
         if not raid_calm_loop.is_running(): raid_calm_loop.start()
         if not nba_daily_injury_loop.is_running(): nba_daily_injury_loop.start()
         if not nba_pregame_injury_loop.is_running(): nba_pregame_injury_loop.start()
+        if not nba_injury_update_loop.is_running(): nba_injury_update_loop.start()
 
         seed_wallets = list(TRACKED_WALLETS) + GODMODE_WALLETS + [HADES_WALLET, PEDRO_WALLET]
         for wallet in seed_wallets:
@@ -2384,9 +2354,6 @@ async def bet(interaction: discord.Interaction, sport: Choice[str], pick: str, u
             )
 
     private = is_private_bettor(interaction.user.id)
-    # The slip stays a real message so it can still be settled by reaction; privacy
-    # comes from the channel it lands in. Only a slip raised from the wrong channel
-    # has to be relocated, and that reply is ephemeral so it leaks nothing.
     relocate = private and interaction.channel_id != PRIVATE_BET_CHANNEL_ID
     await interaction.response.defer(ephemeral=relocate)
     user_id, guild_id = str(interaction.user.id), str(interaction.guild.id)
@@ -2435,7 +2402,6 @@ async def bet(interaction: discord.Interaction, sport: Choice[str], pick: str, u
         slip = await interaction.followup.send(embed=embed, wait=True)
         remember_slip(user_key, bet_id, slip)
 
-    # A public ping or Telegram post would give away a bet nobody was meant to see.
     if ping is not None and not private:
         try:
             await interaction.channel.send(
@@ -2504,12 +2470,8 @@ async def notify_tailers(
     remember_tail_dms(bet_id, dm_refs)
 
 
-# Bots allowed to post bets by @mentioning this bot, in the form
-#   @BetTracker bet <sport> | <pick> | <units>u | <odds>
-# Each bot is its own bettor, with its own P/L and tailers. Discord shows a bot
-# the content of messages that mention it, so no privileged intent is needed.
 BET_BOT_IDS = {
-    1548406554603036793,  # EsportsEdge
+    1548406554603036793,
 }
 
 _MENTION_RE = re.compile(r"<@!?\d+>")
@@ -3645,7 +3607,6 @@ def get_subs() -> dict:
 
 
 def save_subs(subs: dict) -> None:
-    # Write then swap, so a crash mid-write can't wipe everyone's subscription.
     tmp = SUBS_FILE + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(subs, f, indent=2, ensure_ascii=False)
@@ -3681,12 +3642,11 @@ def _explorer_url(network: str, tx: str) -> str:
 
 
 def _tx_key(network: str, tx: str) -> str:
-    # EVM hashes are hex and case-insensitive; Solana signatures are case-sensitive.
     return f"{network}:{tx if network == 'solana' else tx.lower()}"
 
 
 def _inv_network(inv: dict) -> str:
-    return inv.get("network", "polygon")  # requests made before multi-network were all Polygon
+    return inv.get("network", "polygon")
 
 
 def crypto_ready() -> bool:
@@ -3782,7 +3742,6 @@ async def get_or_create_crypto_invoice(user_id: int, network: str, coin: str) ->
 
     if _is_native(network, coin):
         price = (await fetch_usd_prices())[CRYPTO_NETWORKS[network]["native"][2]]
-        # Enough places that one step is under a cent, rounded up so the payment covers the price.
         places = min(decimals, max(2, math.ceil(math.log10(price * 100))))
         shown = math.ceil(SUB_PRICE_USD / price * 10 ** places)
         invoice.update(native=True, price_usd=price, amount_units=shown * 10 ** (decimals - places))
@@ -3796,7 +3755,7 @@ async def get_or_create_crypto_invoice(user_id: int, network: str, coin: str) ->
             return None
         invoice["amount_units"] = random.choice(free) * 10 ** decimals // 100
 
-    subs = get_subs()  # re-read: the price lookup awaited
+    subs = get_subs()
     subs.setdefault("invoices", {})[invoice["id"]] = invoice
     save_subs(subs)
     return invoice
@@ -3905,9 +3864,6 @@ async def _apply_crypto_deposit(network: str, coin: str, amount: int, tx: str, r
     await _finish_crypto_payment(invoice, amount, tx)
 
 
-# Live payment cards, so a confirmed payment can flip "Waiting..." to "received".
-# Discord only allows editing an interaction reply for 15 minutes; after that the
-# DM is the confirmation.
 _payment_cards: dict[str, discord.Interaction] = {}
 
 
@@ -4003,8 +3959,6 @@ def _solana_token_delta(meta: dict, owner: str, mint: str) -> int:
 
 async def _solana_tx(signature: str) -> dict | None:
     return (await _json_rpc(CRYPTO_NETWORKS["solana"]["rpc"], "getTransaction", [
-        # Version 1 is the newest transaction format and most traffic uses it; asking
-        # for less makes the RPC refuse those transactions outright.
         signature, {"encoding": "jsonParsed", "commitment": "finalized", "maxSupportedTransactionVersion": 1},
     ])).get("result")
 
@@ -4081,12 +4035,10 @@ async def claim_crypto_tx(user_id: int, invoice_id: str, tx_ref: str) -> str:
             f"❌ That payment was {_format_units(amount, decimals)} {coin}, below the "
             f"{CRYPTO_MIN_CLAIM_CENTS / 100:.2f} minimum. An admin can help with the difference."
         )
-    # Only a payment made after this request was opened can claim it, so someone
-    # can't take a payment another person made earlier.
     if sent_at < _parse_utc(invoice["created_at"]) - datetime.timedelta(minutes=5):
         return "❌ That payment was sent before you started this payment request, so it can't be claimed here."
 
-    subs = get_subs()  # re-read: the scanner may have used this tx while we checked it
+    subs = get_subs()
     invoice = subs.get("invoices", {}).get(invoice_id)
     if _tx_used(subs, network, tx_ref):
         return "❌ That transaction has already been used for a subscription."
@@ -4104,7 +4056,6 @@ async def claim_crypto_tx(user_id: int, invoice_id: str, tx_ref: str) -> str:
 
 @tasks.loop(seconds=30)
 async def crypto_payment_loop() -> None:
-    # An uncaught error would stop the loop for good, so log and try next tick.
     try:
         await _scan_crypto_payments()
     except Exception as exc:
@@ -4118,14 +4069,14 @@ async def _scan_crypto_payments() -> None:
         return
     subs = get_subs()
     changed = _prune_invoices(subs)
-    if subs.pop("last_block", None) is not None:  # pre-multi-network scan position
+    if subs.pop("last_block", None) is not None:
         changed = True
     open_invoices = [inv for inv in subs.get("invoices", {}).values()
                      if inv["status"] == "open" and not inv.get("native")]
     active = {_inv_network(inv) for inv in open_invoices}
     scan = subs.setdefault("scan", {})
     for net in [n for n in scan if n not in active]:
-        del scan[net]  # nothing to watch, so start fresh next time
+        del scan[net]
         changed = True
     if changed:
         save_subs(subs)
@@ -4153,9 +4104,8 @@ async def _scan_evm(network: str) -> None:
         return
     latest = int(latest_hex, 16) - cfg["confirmations"]
     last = get_subs().get("scan", {}).get(network)
-    # No saved position means a request was just opened: ten minutes back is plenty.
     start = latest - int(600 / cfg["block_time"]) if last is None else last + 1
-    start = max(start, latest - int(86_400 / cfg["block_time"]))  # never more than a day behind
+    start = max(start, latest - int(86_400 / cfg["block_time"]))
 
     for _ in range(10):
         if start > latest:
@@ -4169,7 +4119,7 @@ async def _scan_evm(network: str) -> None:
         }])
         if "result" not in body:
             log.warning("Crypto scan on %s: getLogs failed for %s-%s: %s", network, start, end, body.get("error"))
-            return  # retry this range next tick
+            return
         for event in body["result"]:
             coin = contracts.get(event["address"].lower())
             if not coin:
@@ -4211,15 +4161,14 @@ async def _scan_solana(oldest_request: datetime.datetime) -> None:
 
             newest_done = last
             cutoff = (oldest_request - datetime.timedelta(minutes=5)).timestamp()
-            for sig in reversed(sigs):  # oldest first, so the saved position only moves forward
-                # With no saved position, skip transfers from before any open request.
+            for sig in reversed(sigs):
                 if not last and (sig.get("blockTime") or 0) < cutoff:
                     newest_done = sig["signature"]
                     continue
                 if not sig.get("err"):
                     tx = await _solana_tx(sig["signature"])
                     if tx is None:
-                        break  # not retrievable yet; pick up from here next tick
+                        break
                     delta = _solana_token_delta(tx.get("meta") or {}, owner, mint)
                     if delta > 0:
                         try:
@@ -4259,7 +4208,6 @@ async def _expire_subs() -> None:
             to_remind.append((uid, expires))
     if not (to_remind or to_expire):
         return
-    # Save before any awaits so a payment landing meanwhile isn't overwritten.
     save_subs(subs)
 
     for uid, expires in to_remind:
@@ -4309,7 +4257,7 @@ async def load_all_subs() -> tuple[list[dict], str | None]:
     return subs, note
 
 
-VERITAS_BLACK = discord.Color(0x010101)  # Discord draws 0x000000 as "no colour" (grey)
+VERITAS_BLACK = discord.Color(0x010101)
 
 
 def build_subscribe_embed(user_id: int) -> discord.Embed:
@@ -4521,7 +4469,6 @@ class PaymentCardView(ui.View):
         self.add_item(_back_button(self.back))
 
     async def copy_address(self, interaction: discord.Interaction):
-        # On its own line with nothing around it, so a long-press copies it cleanly on mobile.
         await interaction.response.send_message(CRYPTO_ADDRESSES[(self.network, self.coin)], ephemeral=True)
 
     async def claim(self, interaction: discord.Interaction):
@@ -5043,7 +4990,6 @@ def is_sunshine_wallet(wallet: str) -> bool:
     return (WALLET_NAMES.get(wallet.lower()) or WALLET_NAMES.get(wallet) or "").lower() == "sunshine"
 
 
-# "token_id:side" -> the bet being built from Sunshine's fills on that outcome.
 _sunshine_bets: dict[str, dict] = {}
 
 
@@ -5064,7 +5010,6 @@ def sunshine_on_fill(wallet: str, *, token_id: str, side: str, tx_hash: str,
         return
     if alert_embed is None:
         return
-    # Registered before any await, so the RPC and REST paths can't both open it.
     bet = {
         "wallet": wallet, "token_id": token_id, "side": side.upper(), "last_fill": now,
         "txs": {tx_hash.lower()} if tx_hash else set(), "message": None,
@@ -5146,7 +5091,7 @@ async def _sunshine_post_total(key: str, bet: dict) -> None:
     loop = asyncio.get_running_loop()
     while loop.time() - bet["last_fill"] < SUNSHINE_QUIET_SECONDS:
         await asyncio.sleep(5)
-    _sunshine_bets.pop(key, None)  # any later fill on this outcome starts a new bet
+    _sunshine_bets.pop(key, None)
 
     fills: list[dict] = []
     for _ in range(4):
@@ -5155,19 +5100,18 @@ async def _sunshine_post_total(key: str, bet: dict) -> None:
         except Exception as exc:
             log.warning("Sunshine total: Polymarket fetch failed: %s", exc)
             fills = []
-        # Polymarket's API can lag the chain; wait until it has every fill seen live.
         seen = {(r.get("transaction_hash") or "").lower() for r in fills}
         if fills and bet["txs"] <= seen:
             break
         await asyncio.sleep(15)
     if len(fills) < 2:
-        return  # a single fill: the first post already says it all
+        return
 
     channel = await _sunshine_channel()
     if channel is None:
         return
     embed = build_sunshine_summary(bet["wallet"], fills)
-    track_result = bet["side"] == "BUY"  # a sell closes a position, so there's no bet left to settle
+    track_result = bet["side"] == "BUY"
     if track_result:
         embed.add_field(name="Result", value="⏳ Pending", inline=False)
     reference = bet["message"].to_reference(fail_if_not_exists=False) if bet["message"] else None
@@ -5209,7 +5153,6 @@ def _save_sunshine_results(pending: list[dict]) -> None:
 def fetch_settled_price(token_id: str) -> float | None:
     """The final price of this outcome (1 won, 0 lost, else a split), or None if
     its market hasn't settled yet."""
-    # Gamma leaves closed markets out of results unless asked for them.
     resp = requests.get(GAMMA_API, params={"clob_token_ids": token_id, "closed": "true"}, timeout=15)
     resp.raise_for_status()
     markets = resp.json()
@@ -5252,7 +5195,7 @@ async def _check_sunshine_results() -> None:
     done: set[int] = set()
     for entry in pending:
         if datetime.datetime.fromisoformat(entry["posted_at"]) < stale_before:
-            done.add(entry["message_id"])  # never settled in two weeks; stop asking
+            done.add(entry["message_id"])
             continue
         try:
             price = await loop.run_in_executor(None, fetch_settled_price, entry["token_id"])
@@ -5272,12 +5215,11 @@ async def _check_sunshine_results() -> None:
             await channel.get_partial_message(entry["message_id"]).edit(embed=embed)
             done.add(entry["message_id"])
         except discord.NotFound:
-            done.add(entry["message_id"])  # the total was deleted
+            done.add(entry["message_id"])
         except Exception as exc:
             log.error("Failed to edit Sunshine result: %s", exc)
 
     if done:
-        # Re-read: a new total may have been added while we were checking.
         _save_sunshine_results([e for e in _load_sunshine_results() if e["message_id"] not in done])
 
 
@@ -5317,7 +5259,6 @@ class ModMailTicketView(ui.View):
 
     def __init__(self, addressed: bool | None = None):
         super().__init__(timeout=None)
-        # None shows both, which is only used to register the buttons at startup.
         if addressed is True:
             self.remove_item(self.mark_addressed)
         elif addressed is False:
@@ -5445,7 +5386,6 @@ async def modmailhelp(interaction: discord.Interaction):
         inline=False,
     )
     embed.set_footer(text="Please don't DM mods directly. Tickets make sure nothing gets missed.")
-    # Admins (and the superuser) post it for everyone to see, e.g. to pin in #support.
     perms = getattr(interaction.user, "guild_permissions", None)
     staff = is_superuser(interaction.user.id) or bool(perms and perms.administrator)
     await interaction.response.send_message(embed=embed, ephemeral=not staff)
@@ -5481,14 +5421,13 @@ def claim_trial_role(user_id: int) -> bool:
             "removed": False,
         }
     elif datetime.datetime.fromisoformat(record["expires_at"]) <= now:
-        return False  # already had their free days
+        return False
     else:
-        record["removed"] = False  # back inside the window: give back what's left
+        record["removed"] = False
     _save_join_roles(records)
     return True
 
 
-# --- Anti-raid ----------------------------------------------------------------
 
 _recent_joins: collections.deque[float] = collections.deque()
 raid_state = {"active": False, "manual": False, "last_hot": 0.0}
@@ -5603,7 +5542,6 @@ async def raidmode(interaction: discord.Interaction, state: Choice[str]):
         await end_raid_mode(f"by {interaction.user.mention}")
 
 
-# --- Verification -------------------------------------------------------------
 
 _verify_fails: dict[int, list[float]] = {}
 
@@ -5646,7 +5584,7 @@ class VerifyModal(ui.Modal, title="Verify"):
 
     async def on_submit(self, interaction: discord.Interaction):
         member = interaction.user
-        blocker = _verify_blocker(member)  # raid mode may have started since the pop-up opened
+        blocker = _verify_blocker(member)
         if blocker:
             return await interaction.response.send_message(blocker, ephemeral=True)
         if self.answer.value.strip() != str(self.a + self.b):
@@ -5724,11 +5662,10 @@ async def join_role_expiry_loop() -> None:
                                            reason=f"{JOIN_ROLE_DAYS}-day new member role ended")
                 finished.append(uid)
             except discord.NotFound:
-                finished.append(uid)  # they've left the server
+                finished.append(uid)
             except discord.HTTPException as exc:
                 log.error("Could not remove join role from %s: %s", uid, exc)
         if finished:
-            # Re-read: someone may have joined while we were removing roles.
             records = _load_join_roles()
             for uid in finished:
                 if uid in records:
@@ -5844,7 +5781,6 @@ async def serverinfo(interaction: discord.Interaction):
     )
 
 
-# --- NBA injury reports -------------------------------------------------------
 
 _NBA_STATUS_ORDER = {"out": 0, "doubtful": 1, "questionable": 2, "day-to-day": 3, "probable": 4}
 _NBA_STATUS_ICON = {"out": "🔴", "doubtful": "🟠", "questionable": "🟡", "day-to-day": "🟡", "probable": "🟢"}
@@ -5863,7 +5799,7 @@ def fetch_nba_games(day: datetime.date) -> list[dict]:
             "start": datetime.datetime.fromisoformat(event["date"].replace("Z", "+00:00")),
             "away": {"id": str(teams["away"]["id"]), "name": teams["away"]["displayName"]},
             "home": {"id": str(teams["home"]["id"]), "name": teams["home"]["displayName"]},
-            "state": comp["status"]["type"]["state"],  # pre / in / post
+            "state": comp["status"]["type"]["state"],
         })
     return sorted(games, key=lambda g: g["start"])
 
@@ -5887,20 +5823,27 @@ def fetch_nba_injuries() -> dict[str, list[dict]]:
     return {str(team["id"]): team.get("injuries", []) for team in resp.json().get("injuries", [])}
 
 
+def _nba_injury_what(inj: dict) -> str:
+    """The body part, e.g. "Right Knee", or "" if ESPN doesn't say."""
+    details = inj.get("details") or {}
+    side = details.get("side") if details.get("side") not in (None, "Not Specified") else None
+    return " ".join(x for x in (side, details.get("type")) if x)
+
+
+def _nba_icon(status: str) -> str:
+    return _NBA_STATUS_ICON.get(status.lower(), "⚪")
+
+
 def _nba_team_injuries(injuries: list[dict]) -> str:
-    """One line per player, worst status first, trimmed to fit an embed field."""
+    """One line per player ("Chet Holmgren - Out (Right Knee)"), worst status
+    first, trimmed to fit an embed field."""
     rows = []
     for inj in injuries:
         status = str(inj.get("status") or "Unknown")
-        details = inj.get("details") or {}
-        what = " ".join(x for x in (details.get("side") if details.get("side") not in (None, "Not Specified") else None,
-                                    details.get("type")) if x)
-        line = f"{_NBA_STATUS_ICON.get(status.lower(), '⚪')} **{inj.get('athlete', {}).get('displayName', '?')}** · {status}"
+        what = _nba_injury_what(inj)
+        line = f"{_nba_icon(status)} **{inj.get('athlete', {}).get('displayName', '?')}** - {status}"
         if what:
             line += f" ({what})"
-        if inj.get("shortComment"):
-            comment = inj["shortComment"]
-            line += f"\n↳ *{comment[:140] + '…' if len(comment) > 140 else comment}*"
         rows.append((_NBA_STATUS_ORDER.get(status.lower(), 9), line))
     rows.sort(key=lambda r: r[0])
     if not rows:
@@ -5934,10 +5877,15 @@ async def send_nba_report(header: str, games: list[dict]) -> None:
         return
     loop = asyncio.get_running_loop()
     injuries = await loop.run_in_executor(None, fetch_nba_injuries)
-    channel = bot.get_channel(NBA_INJURY_CHANNEL_ID) or await bot.fetch_channel(NBA_INJURY_CHANNEL_ID)
     embeds = [build_nba_game_embed(g, injuries) for g in games]
     embeds[-1].set_footer(text="Source: ESPN injury report · statuses can change up to tip-off")
+    await _send_nba_embeds(header, embeds)
 
+
+async def _send_nba_embeds(header: str, embeds: list[discord.Embed]) -> None:
+    """Send embeds to the injury channel, splitting across messages to stay inside
+    Discord's limits (10 embeds and 6000 characters per message)."""
+    channel = bot.get_channel(NBA_INJURY_CHANNEL_ID) or await bot.fetch_channel(NBA_INJURY_CHANNEL_ID)
     batch, size, first = [], 0, True
     for embed in embeds:
         if batch and (len(batch) == 10 or size + len(embed) > 5500):
@@ -5946,6 +5894,41 @@ async def send_nba_report(header: str, games: list[dict]) -> None:
         batch.append(embed)
         size += len(embed)
     await channel.send(content=header if first else None, embeds=batch)
+
+
+def _nba_snapshot(injuries: dict[str, list[dict]]) -> dict[str, dict]:
+    """Who's on the injury list right now, keyed "team_id:player name"."""
+    return {
+        f"{team_id}:{inj.get('athlete', {}).get('displayName', '?')}": {
+            "team": team_id,
+            "name": inj.get("athlete", {}).get("displayName", "?"),
+            "status": str(inj.get("status") or "Unknown"),
+            "what": _nba_injury_what(inj),
+        }
+        for team_id, team_injuries in injuries.items()
+        for inj in team_injuries
+    }
+
+
+def diff_nba_injuries(old: dict[str, dict], new: dict[str, dict], teams: set[str]) -> dict[str, list[str]]:
+    """Changes for the given teams, as display lines grouped by team id: a status
+    change, a player added, or a player dropped from the list (now available)."""
+    changes: dict[str, list[str]] = {}
+    for key, now in new.items():
+        if now["team"] not in teams:
+            continue
+        what = f" ({now['what']})" if now["what"] else ""
+        before = old.get(key)
+        if before is None:
+            changes.setdefault(now["team"], []).append(
+                f"{_nba_icon(now['status'])} **{now['name']}** - New: {now['status']}{what}")
+        elif before["status"] != now["status"]:
+            changes.setdefault(now["team"], []).append(
+                f"{_nba_icon(now['status'])} **{now['name']}** - {before['status']} → {now['status']}{what}")
+    for key, before in old.items():
+        if before["team"] in teams and key not in new:
+            changes.setdefault(before["team"], []).append(f"✅ **{before['name']}** - {before['status']} → Available")
+    return changes
 
 
 def _load_nba_posted() -> dict:
@@ -5957,7 +5940,6 @@ def _load_nba_posted() -> dict:
 
 
 def _save_nba_posted(posted: dict) -> None:
-    # Keep about a week, which is plenty to stop repeats after a restart.
     cutoff = (datetime.datetime.now(NBA_TZ).date() - datetime.timedelta(days=7)).isoformat()
     posted = {k: v for k, v in posted.items() if v >= cutoff}
     tmp = NBA_POSTED_FILE + ".tmp"
@@ -5996,7 +5978,6 @@ async def nba_pregame_injury_loop() -> None:
         now = datetime.datetime.now(datetime.timezone.utc)
         today = now.astimezone(NBA_TZ).date()
         posted = _load_nba_posted()
-        # NBA games tip off before midnight ET, so a game's pre-game hour is always on its own ET date.
         games = await _cached_nba_games(today)
         due = [
             g for g in games
@@ -6014,6 +5995,105 @@ async def nba_pregame_injury_loop() -> None:
         _save_nba_posted(posted)
     except Exception as exc:
         log.error("NBA pre-game injury report failed: %s", exc)
+
+
+@bot.tree.command(name="nbainjury", description="ADMIN ONLY: Post an NBA injury report now")
+@app_commands.guilds(discord.Object(VERITAS_GUILD_ID))
+@app_commands.default_permissions(administrator=True)
+@app_commands.describe(report="Which report to post (default: today's full slate)")
+@app_commands.choices(report=[
+    Choice(name="Today's full slate", value="slate"),
+    Choice(name="Next tip-off", value="next"),
+])
+@admin_or_superuser()
+async def nbainjury(interaction: discord.Interaction, report: Choice[str] = None):
+    """Post a report on demand, e.g. to test. It doesn't count as the scheduled
+    noon or pre-game post, so those still go out as normal."""
+    await interaction.response.defer(ephemeral=True)
+    today = datetime.datetime.now(NBA_TZ).date()
+    try:
+        games = await asyncio.get_running_loop().run_in_executor(None, fetch_nba_games, today)
+    except Exception as exc:
+        log.error("NBA schedule fetch failed: %s", exc)
+        return await interaction.followup.send("❌ Couldn't reach ESPN for today's schedule. Try again in a minute.", ephemeral=True)
+
+    if report and report.value == "next":
+        upcoming = [g for g in games if g["state"] == "pre"]
+        if not upcoming:
+            return await interaction.followup.send("No games left to tip off today.", ephemeral=True)
+        first = upcoming[0]["start"]
+        games = [g for g in upcoming if g["start"] == first]
+        header = f"## ⏰ Next Tip-off · {len(games)} game{'s' if len(games) != 1 else ''}"
+    else:
+        if not games:
+            return await interaction.followup.send("No NBA games today.", ephemeral=True)
+        header = (f"## 🏥 NBA Injury Report · {today.strftime('%A, %B')} {today.day}\n"
+                  f"{len(games)} game{'s' if len(games) != 1 else ''} today.")
+
+    try:
+        await send_nba_report(header, games)
+    except Exception as exc:
+        log.error("On-demand NBA report failed: %s", exc)
+        return await interaction.followup.send("❌ Couldn't post the report. Check the bot can post in that channel.", ephemeral=True)
+    await interaction.followup.send(f"✅ Posted in <#{NBA_INJURY_CHANNEL_ID}>.", ephemeral=True)
+
+
+def _load_nba_snapshot() -> dict | None:
+    try:
+        with open(NBA_SNAPSHOT_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def _save_nba_snapshot(snapshot: dict) -> None:
+    tmp = NBA_SNAPSHOT_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(snapshot, f)
+    os.replace(tmp, NBA_SNAPSHOT_FILE)
+
+
+@tasks.loop(minutes=NBA_UPDATE_CHECK_MINUTES)
+async def nba_injury_update_loop() -> None:
+    """Post status changes for teams playing today, from noon ET until their tip-off.
+    Before noon the list is still tracked, but the noon report covers those changes."""
+    try:
+        loop = asyncio.get_running_loop()
+        injuries = await loop.run_in_executor(None, fetch_nba_injuries)
+        if len(injuries) < 15:
+            log.warning("NBA injury feed looked partial (%d teams); skipping this check", len(injuries))
+            return
+        new = _nba_snapshot(injuries)
+        old = _load_nba_snapshot()
+        _save_nba_snapshot(new)
+        if old is None:
+            return
+
+        now_et = datetime.datetime.now(NBA_TZ)
+        if now_et.time() < NBA_DAILY_REPORT_TIME.replace(tzinfo=None):
+            return
+        games = [g for g in await _cached_nba_games(now_et.date()) if g["state"] == "pre"]
+        playing = {g[side]["id"]: (g, side) for g in games for side in ("away", "home")}
+        changes = diff_nba_injuries(old, new, set(playing))
+        if not changes:
+            return
+
+        embeds = []
+        for team_id, lines in changes.items():
+            game, side = playing[team_id]
+            other = "home" if side == "away" else "away"
+            embed = discord.Embed(
+                title=f"{game[side]['name']}",
+                description="\n".join(lines),
+                colour=0xC9082A,
+            )
+            tip = game["start"].astimezone(NBA_TZ)
+            embed.set_footer(text=f"{'@' if side == 'away' else 'vs'} {game[other]['name']} · "
+                                  f"tip-off {tip.hour % 12 or 12}:{tip:%M} {tip:%p} ET")
+            embeds.append(embed)
+        await _send_nba_embeds("## 🔄 Injury Update", embeds)
+    except Exception as exc:
+        log.error("NBA injury update check failed: %s", exc)
 
 
 @bot.tree.command(name="sunshine", description="⚙️ Advanced settings")

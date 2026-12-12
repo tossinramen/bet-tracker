@@ -184,6 +184,13 @@ VERITAS_AVATAR_PATHS = (
 )
 VERITAS_WHOP_URL = "https://whop.com/vespera-sports/subscription-to-vespera-sports/"
 
+TRANSLATOR_BRAND_GUILD_ID = 1581097396077732080
+TRANSLATOR_BRAND_NAME = "번역하다"
+TRANSLATOR_AVATAR_PATHS = (
+    os.path.join(_BOT_DIR, "assets", "cats.jpg"),
+    os.path.join(_BOT_DIR, "cats.jpg"),
+)
+
 
 SUNSHINE_PASSCODE: str = os.getenv("SUNSHINE_PASSCODE", "sunny")
 SUNSHINE_CHANNEL_ID = 1572521736568569968
@@ -3517,38 +3524,43 @@ async def edithistory(interaction: discord.Interaction, bet_id: str, new_pick: s
 
 
 async def apply_veritas_branding(client: commands.Bot) -> None:
-    """Rename the bot and swap its avatar, on the Veritas server only."""
-    guild = client.get_guild(VERITAS_GUILD_ID)
+    """Per-server names and avatars: Veritas, and the translator server."""
+    await apply_guild_branding(client, VERITAS_GUILD_ID, VERITAS_NAME, VERITAS_AVATAR_PATHS)
+    await apply_guild_branding(client, TRANSLATOR_BRAND_GUILD_ID, TRANSLATOR_BRAND_NAME, TRANSLATOR_AVATAR_PATHS)
+
+
+async def apply_guild_branding(client: commands.Bot, guild_id: int, name: str, avatar_paths: tuple[str, ...]) -> None:
+    """Rename the bot and swap its avatar in one server only. Other servers keep the defaults."""
+    guild = client.get_guild(guild_id)
     if guild is None or guild.me is None:
         return
 
-    if guild.me.nick != VERITAS_NAME:
+    if guild.me.nick != name:
         try:
-            await guild.me.edit(nick=VERITAS_NAME)
-            log.info("Set nickname to %s in %s", VERITAS_NAME, guild.name)
+            await guild.me.edit(nick=name)
+            log.info("Set nickname to %s in %s", name, guild.name)
         except Exception as exc:
-            log.error("Failed to set Veritas nickname: %s", exc)
+            log.error("Failed to set nickname in %s: %s", guild.name, exc)
 
-    avatar_path = next((p for p in VERITAS_AVATAR_PATHS if os.path.isfile(p)), None)
+    avatar_path = next((p for p in avatar_paths if os.path.isfile(p)), None)
     if avatar_path is None:
-        log.warning("Veritas avatar not found at %s; skipping avatar.", " or ".join(VERITAS_AVATAR_PATHS))
+        log.warning("Avatar for %s not found at %s; skipping avatar.", guild.name, " or ".join(avatar_paths))
         return
     with open(avatar_path, "rb") as f:
         avatar_data = f.read()
 
-   
     digest = hashlib.sha256(avatar_data).hexdigest()
     data = get_data()
     branding = data.setdefault("__branding__", {})
-    if branding.get(str(VERITAS_GUILD_ID)) == digest:
+    if branding.get(str(guild_id)) == digest:
         return
     try:
         await guild.me.edit(avatar=avatar_data)
-        branding[str(VERITAS_GUILD_ID)] = digest
+        branding[str(guild_id)] = digest
         save_data(data)
-        log.info("Updated Veritas avatar in %s", guild.name)
+        log.info("Updated avatar in %s", guild.name)
     except Exception as exc:
-        log.error("Failed to set Veritas avatar: %s", exc)
+        log.error("Failed to set avatar in %s: %s", guild.name, exc)
 
 
 

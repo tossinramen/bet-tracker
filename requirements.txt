@@ -6,3 +6,4 @@ websockets
 eth-abi
 matplotlib
 cryptography
+anthropic>=2.5.0

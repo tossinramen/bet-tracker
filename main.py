@@ -30,7 +30,7 @@ from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 from matplotlib.ticker import FuncFormatter, MaxNLocator
 
-from translator.translator_bot import start_translator
+from translator.translator_bot import setup_translator
 
 load_dotenv()
 
@@ -51,6 +51,8 @@ POLL_INTERVAL: float = 2.0
 intents = discord.Intents.default()
 intents.reactions = True
 intents.members = True
+intents.message_content = True
+TRANSLATOR_GUILD_ID: int | None = int(os.getenv("TRANSLATOR_GUILD_ID", "0") or 0) or None
 
 
 
@@ -2181,8 +2183,6 @@ class MyBot(commands.Bot):
         )
 
     async def setup_hook(self):
-        # Separate translator bot (own token), owner-only /translate. Skipped if TRANSLATOR_TOKEN unset.
-        self.translator_task = start_translator(SUPERUSER_ID)
         try:
             loop = asyncio.get_running_loop()
             loop.set_default_executor(concurrent.futures.ThreadPoolExecutor(max_workers=50))
@@ -2197,14 +2197,20 @@ class MyBot(commands.Bot):
             self.add_view(VerifyPanelView())
             self.add_view(RaidAlertView())
             
-            self.tree.on_error = self.on_app_command_error 
-            
+            self.tree.on_error = self.on_app_command_error
+            translator_guild = setup_translator(self, SUPERUSER_ID, TRANSLATOR_GUILD_ID)
+
             await self.tree.sync()
             log.info("Synced slash commands.")
             try:
                 await self.tree.sync(guild=discord.Object(VERITAS_GUILD_ID))
             except Exception as e:
                 log.error(f"Veritas command sync failed (is the bot in that server?): {e}")
+            if translator_guild is not None and translator_guild.id != VERITAS_GUILD_ID:
+                try:
+                    await self.tree.sync(guild=translator_guild)
+                except Exception as e:
+                    log.error(f"Translator command sync failed (is the bot in server {translator_guild.id}?): {e}")
         except Exception as e:
             log.error(f"Setup Hook Error: {e}")
 

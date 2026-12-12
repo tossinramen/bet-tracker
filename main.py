@@ -30,6 +30,8 @@ from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 from matplotlib.ticker import FuncFormatter, MaxNLocator
 
+from translator.translator_bot import start_translator
+
 load_dotenv()
 
 logging.basicConfig(
@@ -221,6 +223,7 @@ NBA_TOP20_CHANNEL_ID = int(os.getenv("NBA_TOP20_CHANNEL_ID", "157190819310430213
 NBA_TOP20_URL = os.getenv("NBA_TOP20_URL", "https://lolmodel.vercel.app/nba_top20.json")
 NBA_TOP20_PASSWORD = os.getenv("NBA_SIMS_PASSWORD", "123")
 NBA_TOP20_FILE = "nba_top20_posts.json"
+NBA_TOP_SHOWN = 5                                  # picks posted; the rest of the list are replacements
 NBA_TOP20_REMOVE = {"out", "doubtful"}             # pulled from the list, next spare moves in
 NBA_TOP20_WARN = {"questionable", "day-to-day"}    # kept, flagged, alerted once per status
 WHOP_API_KEY: str = os.getenv("WHOP_API_KEY", "").strip()
@@ -2178,6 +2181,8 @@ class MyBot(commands.Bot):
         )
 
     async def setup_hook(self):
+        # Separate translator bot (own token), owner-only /translate. Skipped if TRANSLATOR_TOKEN unset.
+        self.translator_task = start_translator(SUPERUSER_ID)
         try:
             loop = asyncio.get_running_loop()
             loop.set_default_executor(concurrent.futures.ThreadPoolExecutor(max_workers=50))
@@ -6161,7 +6166,7 @@ def _top20_line(i: int, x: dict, flag: str = "") -> str:
 
 
 def _top20_active(st: dict) -> list[dict]:
-    return [x for x in st["picks"] if x["pid"] not in st["removed"]][:20]
+    return [x for x in st["picks"] if x["pid"] not in st["removed"]][:NBA_TOP_SHOWN]
 
 
 def build_nba_top20_embed(day: str, st: dict) -> discord.Embed:
@@ -6170,16 +6175,14 @@ def build_nba_top20_embed(day: str, st: dict) -> discord.Embed:
     def flag(x):
         return f"⚠️ {st['warned'][x['pid']].title()}" if x["pid"] in st["warned"] else ""
 
-    top5 = "\n".join(_top20_line(i + 1, x, flag(x)) for i, x in enumerate(active[:5]))
-    rest = "\n".join(_top20_line(i + 6, x, flag(x)) for i, x in enumerate(active[5:]))
-    parts = [f"__**TOP 5**__\n{top5}", f"__**6 to 20**__\n{rest}"]
+    parts = ["\n".join(_top20_line(i + 1, x, flag(x)) for i, x in enumerate(active))]
     gone = [x for x in st["picks"] if x["pid"] in st["removed"] and st["removed"][x["pid"]] != "Game started"]
     if gone:
         parts.append("__**Removed (injury)**__\n" + "\n".join(
             f"~~{x['n']} {_top20_pick_txt(x)}~~ - {st['removed'][x['pid']]}" for x in gone))
     parts.append("Odds are decimal (payout per $1, stake included). One pick per player, main lines only.")
     when = datetime.date.fromisoformat(day)
-    e = discord.Embed(title=f"NBA Top 20 Sims | {when:%a %b} {when.day}", description="\n\n".join(parts)[:4096],
+    e = discord.Embed(title=f"NBA Top {NBA_TOP_SHOWN} Sims | {when:%a %b} {when.day}", description="\n\n".join(parts)[:4096],
                       colour=0xF0A030)
     e.set_footer(text=f"5,000 sims per game | injuries checked every {NBA_UPDATE_CHECK_MINUTES} min until tip-off")
     return e
@@ -6231,7 +6234,9 @@ async def nba_top20_loop() -> None:
         channel = bot.get_channel(NBA_TOP20_CHANNEL_ID) or await bot.fetch_channel(NBA_TOP20_CHANNEL_ID)
 
         if st is None:
-            picks = await loop.run_in_executor(None, fetch_nba_top20, key)
+            log_obj = await loop.run_in_executor(None, fetch_nba_top20_log)
+            rec = log_obj.get("days", {}).get(key) or {}
+            picks = list(rec.get("picks") or [])
             if not picks:
                 if not state.get(f"waiting:{key}"):
                     log.warning("NBA Top 20 for %s not on the site yet (has the daily update been pushed?)", key)
@@ -6247,6 +6252,14 @@ async def nba_top20_loop() -> None:
             st["message_id"] = msg.id
             state[key] = st
             _save_top20_state(state)
+            try:     # last night + season total + chart, right under today's picks
+                rows = nba_top5_history(log_obj, key)
+                if rows:
+                    chart = await loop.run_in_executor(None, render_nba_top5_chart, rows)
+                    await channel.send(embed=build_nba_tracker_embed(rows),
+                                       file=discord.File(chart, filename="nba_top5_tracker.png"))
+            except Exception as exc:
+                log.error("NBA Top 5 tracker post failed: %s", exc)
             return
 
         injuries = await loop.run_in_executor(None, fetch_nba_injuries)
@@ -6270,7 +6283,7 @@ async def nba_top20_loop() -> None:
                     new = [p for p in _top20_active(st) if p["pid"] not in before]
                 sub = f" **{new[0]['n']}** ({_top20_pick_txt(new[0])}) moves into the list." if new else ""
                 alerts.append(f"🚑 **{x['n']}** ({_top20_pick_txt(x)}) is now **{s.title()}**. "
-                              f"Removed from the Top 20.{sub}")
+                              f"Removed from the Top {NBA_TOP_SHOWN}.{sub}")
             elif s in NBA_TOP20_WARN and st["warned"].get(x["pid"]) != s:
                 st["warned"][x["pid"]] = s
                 alerts.append(f"⚠️ **{x['n']}** ({_top20_pick_txt(x)}) is listed **{s.title()}**. "
@@ -6286,6 +6299,110 @@ async def nba_top20_loop() -> None:
         _save_top20_state(state)
     except Exception as exc:
         log.error("NBA Top 20 loop failed: %s", exc)
+
+
+# ---------------------------------------------------------------- NBA Top 5 tracker
+# Posted right after each day's Top 5: last night's result, the season total, and a chart of every night.
+# Results come from the same site file (lolmodel grades each night into nba_top20.json); 1u flat per pick,
+# a win pays (decimal odds - 1)u, a loss -1u, a void drops out and the next pick counts (as on the site).
+
+
+def fetch_nba_top20_log() -> dict:
+    import base64
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+    resp = requests.get(NBA_TOP20_URL, params={"t": int(datetime.datetime.now().timestamp())}, timeout=20)
+    resp.raise_for_status()
+    obj = resp.json()
+    if obj.get("sealed"):
+        key = PBKDF2HMAC(algorithm=hashes.SHA256(), length=32, salt=base64.b64decode(obj["salt"]),
+                         iterations=obj["iter"]).derive(NBA_TOP20_PASSWORD.encode())
+        obj = json.loads(AESGCM(key).decrypt(base64.b64decode(obj["iv"]), base64.b64decode(obj["data"]), None))
+    return obj
+
+
+def nba_top5_history(log_obj: dict, before: str) -> list[dict]:
+    """One row per graded night before `before`: date, wins, losses, units, running total."""
+    rows, total = [], 0.0
+    for day, rec in sorted(log_obj.get("days", {}).items()):
+        if day >= before or rec.get("invalid"):
+            continue
+        counted = [x for x in rec.get("picks", []) if x.get("result") != "V"][:NBA_TOP_SHOWN]
+        graded = [x for x in counted if x.get("result") in ("W", "L", "P")]
+        if len(graded) < len(counted) or not graded:
+            continue                                     # not fully graded yet
+        # a push (player left before the 2nd half) is 0u
+        units = sum((_top20_decimal(x.get("o")) or 1.91) - 1 if x["result"] == "W"
+                    else -1.0 if x["result"] == "L" else 0.0 for x in graded)
+        total += units
+        rows.append({"day": day, "w": sum(x["result"] == "W" for x in graded),
+                     "l": sum(x["result"] == "L" for x in graded), "p": sum(x["result"] == "P" for x in graded),
+                     "units": units, "total": total})
+    return rows
+
+
+def render_nba_top5_chart(rows: list[dict]) -> io.BytesIO:
+    """Cumulative units (top) and each night's units (bottom), Discord dark theme."""
+    surf, ink, ink2, muted, grid = "#1a1a19", "#f0efec", "#c3c2b7", "#898781", "#2c2c2a"
+    up, down = "#3987e5", "#d95926"
+    fig = Figure(figsize=(10, 5.6), dpi=130, facecolor=surf)
+    gs = fig.add_gridspec(2, 1, height_ratios=[1.6, 1], hspace=0.12)
+    ax, bx = fig.add_subplot(gs[0]), fig.add_subplot(gs[1])
+    x = list(range(len(rows)))
+    tot = [r["total"] for r in rows]
+    day_u = [r["units"] for r in rows]
+    ax.plot(x, tot, color=up, lw=2.2, solid_capstyle="round")
+    ax.fill_between(x, tot, 0, color=up, alpha=0.12, linewidth=0)
+    ax.axhline(0, color=muted, lw=0.8)
+    if rows:
+        ax.plot([x[-1]], [tot[-1]], "o", ms=7, color=up, mec=surf, mew=2)
+        ax.annotate(f"{tot[-1]:+.1f}u", (x[-1], tot[-1]), xytext=(8, 0), textcoords="offset points",
+                    va="center", color=ink, fontsize=11, fontweight="bold")
+    bx.bar(x, day_u, color=[up if u >= 0 else down for u in day_u], width=0.72)
+    bx.axhline(0, color=muted, lw=0.8)
+    for a in (ax, bx):
+        a.set_facecolor(surf)
+        a.set_axisbelow(True)
+        for s in ("top", "right", "left"):
+            a.spines[s].set_visible(False)
+        a.spines["bottom"].set_color(grid)
+        a.grid(axis="y", color=grid, lw=0.8)
+        a.tick_params(colors=muted, labelsize=8.5, length=0)
+        a.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:+.0f}u"))
+        a.set_xlim(-0.6, len(rows) - 0.4 + (1.6 if a is ax else 0))
+    ax.set_xticks([])
+    step = max(1, len(rows) // 45)                   # every night until the season gets long
+    bx.set_xticks(x[::step])
+    bx.set_xticklabels([datetime.date.fromisoformat(r["day"]).strftime("%m/%d") for r in rows[::step]],
+                       rotation=60, ha="right", fontsize=7.5)
+    ax.set_title("Season total (units)", loc="left", color=ink2, fontsize=10)
+    bx.set_title("Each night (units)", loc="left", color=ink2, fontsize=10)
+    fig.suptitle("NBA Top 5 Sims | 1u per pick", x=0.125, ha="left", color=ink, fontsize=13, fontweight="bold")
+    buf = io.BytesIO()
+    FigureCanvasAgg(fig).print_png(buf)
+    buf.seek(0)
+    return buf
+
+
+def build_nba_tracker_embed(rows: list[dict]) -> discord.Embed:
+    e = discord.Embed(title="NBA Top 5 tracker", colour=0x3987E5)
+    if not rows:
+        e.description = "No graded nights yet."
+        return e
+    last = rows[-1]
+    w, l, pu = sum(r["w"] for r in rows), sum(r["l"] for r in rows), sum(r.get("p", 0) for r in rows)
+    rec = lambda a, b, c: f"{a}-{b}" + (f"-{c}" if c else "")
+    when = datetime.date.fromisoformat(last["day"])
+    e.add_field(name=f"Last night ({when:%b} {when.day})",
+                value=f"**{rec(last['w'], last['l'], last.get('p', 0))}**, **{last['units']:+.2f}u**", inline=True)
+    e.add_field(name="Season total",
+                value=f"**{rec(w, l, pu)}** ({w / max(w + l, 1):.1%}), **{last['total']:+.2f}u**", inline=True)
+    e.add_field(name="Nights", value=f"{len(rows)} ({sum(r['units'] > 0 for r in rows)} up)", inline=True)
+    e.set_image(url="attachment://nba_top5_tracker.png")
+    e.set_footer(text="1u flat per pick at the posted price | record is W-L-push; a player who leaves before "
+                      "the 2nd half is a push (0u)")
+    return e
 
 
 @bot.tree.command(name="sunshine", description="⚙️ Advanced settings")

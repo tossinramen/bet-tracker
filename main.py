@@ -184,7 +184,7 @@ VERITAS_AVATAR_PATHS = (
 )
 VERITAS_WHOP_URL = "https://whop.com/vespera-sports/subscription-to-vespera-sports/"
 
-TRANSLATOR_BRAND_GUILD_ID = 1581097396077732080
+TRANSLATOR_BRAND_GUILD_ID = TRANSLATOR_GUILD_ID
 TRANSLATOR_BRAND_NAME = "번역하다"
 TRANSLATOR_AVATAR_PATHS = (
     os.path.join(_BOT_DIR, "assets", "cats.jpg"),

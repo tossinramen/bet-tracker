@@ -93,7 +93,7 @@ async def claude_translate(client: anthropic.AsyncAnthropic, text: str, target: 
         raise RuntimeError("Claude declined to translate this message")
     return "".join(block.text for block in response.content if block.type == "text").strip()
 
-STATE_FILE = "translator_state.json"
+STATE_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "translator_state.json")
 
 
 def load_state() -> dict[int, str]:
@@ -105,6 +105,7 @@ def load_state() -> dict[int, str]:
 
 
 def save_state(active: dict[int, str]) -> None:
+    os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
     tmp = STATE_FILE + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump({str(guild_id): key for guild_id, key in active.items()}, f, indent=2)

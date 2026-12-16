@@ -1,15 +1,25 @@
-# Bet Tracking Bot Tester
+# Bet Tracker
 
-A Discord bot for tracking, settling, and comparing sports bets within a discord server. Supports American and decimal odds, posting/editing/deleting bets with ease, a full stats profile per user, a server-wide leaderboard, and a tail system to follow other bettors with bets being directly sent to DMs.
+A Discord bot for tracking, settling, and comparing sports bets within a Discord server. Supports American and decimal odds, posting/editing/deleting bets with ease, a full stats profile per user, server-wide leaderboards and P/L charts, and a tail system that DMs you other bettors' picks as they post them.
 
-Currently used by 3 different servers, with 1000+ users in total.
-Contact me on discord on email for an invite link for the bot, or host it yourself using the code. 
+**Bet Tracker has passed 10,000 users.** Contact me on Discord or by email for an invite link, or host it yourself using the code.
+
+<img width="430" alt="Discord notice: Bet Tracker has reached 10,000 users" src="assets/Screenshot_354.jpg" />
 
 Examples of usage:
+
 <img width="364" height="511" alt="image" src="https://github.com/user-attachments/assets/624d9660-f36e-45fa-8d50-4a5988483d0c" />
 <img width="425" height="800" alt="image" src="https://github.com/user-attachments/assets/1ad5401d-8562-46b5-8a86-a3f24bb1314d" />
 
+---
 
+## Features
+
+- Post bets with `/bet`, settle them with reactions or interactive buttons, cash out early, edit or delete
+- Profiles, bet history, leaderboards (all-time, weekly, monthly), server stats
+- Cumulative P/L charts for the whole server or one bettor, with 1D / 7D / 1M / 6M / 1Y / ALL ranges
+- `/tail` a bettor to get their picks by DM, optionally for one sport only; the DM is marked with the result when the bet settles
+- Approved bots can post bets too, by mentioning Bet Tracker with `bet <sport> | <pick> | <units>u | <odds>`
 
 ---
 
@@ -18,22 +28,22 @@ Examples of usage:
 ### Requirements
 
 - Python 3.11+
-- `discord.py` 
-- `python-dotenv`
-
-Install dependencies:
+- Packages in `requirements.txt` (`discord.py`, `python-dotenv`, `aiohttp`, `requests`, `websockets`, `eth-abi`, `matplotlib`, `cryptography`, `anthropic`)
 
 ```bash
 pip install -r requirements.txt
 ```
 
-### Environment
+### Discord Developer Portal
 
-Create a `.env` file in the root directory:
+Under **Bot → Privileged Gateway Intents**, turn on:
 
-```
-DISCORD_TOKEN=your_bot_token_here
-```
+- **Server Members Intent**
+- **Message Content Intent** (needed for bets posted by other bots)
+
+Without them Discord refuses the bot's login. Apps with 10,000+ users need Discord's approval for privileged intents.
+
+
 
 ### Running the Bot
 
@@ -41,7 +51,20 @@ DISCORD_TOKEN=your_bot_token_here
 python main.py
 ```
 
-On startup the bot syncs all slash commands to Discord automatically.
+On startup the bot syncs all slash commands to Discord automatically. To keep it running on a server, run it as a service (for example with `systemd`).
+
+### Project Layout
+
+```
+main.py              the bot
+translator/          optional add-on module
+assets/              images (avatars, README screenshots)
+data/                live data the bot writes (bets, settings), created automatically
+scripts/             old test scripts
+requirements.txt
+```
+
+`data/`, `.env`, backups and keys are excluded from git.
 
 ---
 
@@ -49,7 +72,7 @@ On startup the bot syncs all slash commands to Discord automatically.
 
 ### Units
 
-Every bet is sized in **units** (0–10). Units are a relative stake — the bot tracks profit and loss in units rather than a currency amount.
+Every bet is sized in **units**. Units are a relative stake: the bot tracks profit and loss in units rather than a currency amount. Admins can set unit and odds limits per server with `/serversettings`.
 
 ### Odds
 
@@ -72,7 +95,7 @@ Odds are stored internally in decimal format. The display on bet slips shows bot
 
 ### Data Storage
 
-All bets are saved in `bets.json` in the project root. Each bet record contains:
+All bets are saved in `data/bets.json`. Each bet record contains:
 
 ```
 bet_id        — unique 8-character ID
@@ -84,7 +107,8 @@ original_odds — odds as entered by the user
 status        — Pending | Win | Loss | Void | Cashed Out
 profit        — net units won/lost
 user_name     — display name at time of bet
-timestamp     — ISO 8601 timestamp in EST
+timestamp     — ISO 8601 timestamp in the server's timezone
+settled_at    — when the bet was graded (used by the P/L charts)
 ```
 
 ---
@@ -110,160 +134,43 @@ Removing a reaction resets the bet back to **Pending**.
 
 ### Interactive Settling (via `/pending`)
 
-Use `/pending` or `/pendingall` to open an interactive view with buttons: **Win**, **Loss**, **Void**, **Cash Out**, and **Edit**. Bets are navigated one at a time with Prev/Next controls.
+Use `/pending` or `/pendingall` to open an interactive view with buttons: **Win**, **Loss**, **Void**, **Cash Out**, and **Edit**. Bets are navigated one at a time with Prev/Next controls. Settling here also adds the result reaction to the original bet slip.
 
 ---
 
 ## Commands
 
-### `/bet [sport] [pick] [units] [odds]`
+| Command | What it does |
+|---|---|
+| `/bet [sport] [pick] [units] [odds] (ping)` | Post a bet slip; tailers get a DM |
+| `/profile (@user)` | Record, win rate, P/L, ROI, average odds and units, and a per-sport breakdown |
+| `/history (@user) [sport] [status]` | Paginated bet history, newest first |
+| `/pnl` | Your total P/L and record |
+| `/leaderboard` | Rankings by units won: All-Time, Weekly, Monthly, and up to 4 weeks back |
+| `/weekly (weeks_ago)` | Jump straight to a weekly leaderboard |
+| `/serverstats` | Whole-server record, win rate, ROI, units wagered and the top bettor |
+| `/serverpnl` · `/personalpnl (@user)` | Cumulative P/L chart for the server or one bettor |
+| `/pending (@user)` · `/pendingall` | Settle pending bets with buttons (in `/pendingall`, staff only) |
+| `/cashout [bet_id] [payout_amount] [cashout_odds]` | Settle a bet early |
+| `/editbet [bet_id] [sport] [pick] [units] [odds] (@user)` | Replace a bet with corrected details |
+| `/removebet [bet_id]` | Delete a bet (or react 💩 on the slip) |
+| `/tail @user (sport)` | Get DMs when a bettor posts; add a sport to follow only that sport; run again to untail |
+| `/help` | Command list and settling guide inside Discord |
 
-Posts a new bet slip.
-
-- **sport** — select from the dropdown (see supported sports below)
-- **pick** — the event or selection (free text)
-- **units** — wager size, 0–10
-- **odds** — American (`+220`, `-110`) or decimal (`1.91`)
-
-A bet slip embed is posted in the channel. Any users tailing you will receive a DM automatically.
-
----
-
-### `/profile (@user)`
-
-Displays a bettor's full stats profile.
-
-- Record (W-L), Win Rate, P/L, ROI, Avg Odds, Avg Units
-- Sport-by-sport breakdown showing record and P/L for each sport
-- Pending bet count if applicable
-
-Defaults to yourself if no user is mentioned.
-
----
-
-### `/history (@user) [sport] [status]`
-
-Shows a paginated bet history (5 per page, most recent first).
-
-- Optional `@user` to view another member's history
-- Optional `sport` filter to narrow to a specific sport/league
-- Optional `status` filter: `Win`, `Loss`, `Void`, `Cashed Out`, `Pending`
-
----
-
-### `/leaderboard`
-
-Shows a server-wide leaderboard ranked by total units won.
-
-Each entry displays:
-- Record (W-L)
-- Win rate
-- ROI %
-- Avg units
-
-Use the timeframe selector to switch between:
-- **All-Time**
-- **Weekly** (Monday 12:00 AM – Sunday 11:59 PM EST)
-- **Monthly** (last 30 days)
-
-Paginated at 10 users per page.
-
----
-
-### `/pnl`
-
-Quick summary of your own stats:
-- Total profit/loss in units
-- Record: Wins, Losses, Cash Outs/Voids
-
----
-
-### `/pending (@user)`
-
-Opens an interactive view of a user's pending bets. Defaults to yourself.
-
-Buttons available:
-- ✅ **Win** — settle as a win
-- ❌ **Loss** — settle as a loss
-- ⏹️ **Void** — settle as void (no profit/loss)
-- 💰 **Cash Out** — opens a modal to enter profit/loss amount or cashout odds
-- ✏️ **Edit** — opens a modal to update the sport, pick, units, or odds
-- ⬅️ / ➡️ — navigate between pending bets
-
-The bet owner can settle their own bets. Admins and staff can settle any bet.
-
----
-
-### `/pendingall`
-
-Same interactive view as `/pending`, but shows **all** pending bets across the entire server, sorted by timestamp (oldest first).
-
-> In this view, **only administrators and staff** can settle bets. Regular users can browse but not act.
-
----
-
-### `/cashout [bet_id] [payout_amount] [cashout_odds]`
-
-Settles your own bet early before the match ends.
-
-Provide one of:
-- `payout_amount` — net P/L in units (e.g. `-0.5` or `+1.8`)
-- `cashout_odds` — cashout odds in decimal (e.g. `1.5`); profit is calculated from your original stake
-
-The bet is marked as **Cashed Out** and the profit is recorded.
-
----
-
-### `/editbet [bet_id] [sport] [pick] [units] [odds] (@user)`
-
-Replaces an existing bet with corrected details.
-
-- The original slip is deleted from the channel
-- A new slip is posted with the corrected info and a new bet ID
-- Status is reset to **Pending**
-
-Optional `@user` parameter allows staff/admins to edit bets on behalf of another member.
-
----
-
-### `/removebet [bet_id]`
-
-Permanently deletes a bet by its ID. The bet owner, admins, and staff can remove bets. You can also react with 💩 on the slip itself.
-
----
-
-### `/edithistory [bet_id] [pick] [units] [odds] [status] [result_units]`
-
-**Administrator only.** Manually overrides every field of an existing bet, including the exact profit/loss amount. Useful for fixing historical records that need a custom result.
-
----
-
-### `/tail @user`
-
-Subscribe to a bettor's activity. You will receive a **private DM** every time that user posts a new bet via `/bet`.
-
-Run the same command again on the same user to **untail** them.
-
-- You cannot tail yourself
-- You cannot tail a bot
-
----
-
-### `/help`
-
-Displays the full command list and a quick settling guide inside Discord.
+**Admin commands:** `/edithistory` (override any field of a bet, including the exact result), `/serversettings` (unit and odds limits), `/settimezone`, `/resethistory`.
 
 ---
 
 ## Supported Sports
 
 ```
-League           Basketball       CS2              Valorant
-Dota             Tennis           MMA              Cricket
-Baseball         Soccer           Hockey           Kalshi/Poly Trades
-COD              Table Tennis     Badminton        Volleyball
-Rugby            Boxing           Darts            Snooker
-Electronic Sports  Mixed Parlay   Golf             Rainbow 6
+League             Basketball         CS2                Val
+Dota               American Football  Tennis             MMA
+Cricket            Baseball           Soccer             Hockey
+Kalshi/Poly Trades COD                Table Tennis       Badminton
+Volleyball         Rugby              Boxing             Darts
+Electronic Sports  Mixed Parlay       Golf               Rainbow 6
+Other
 ```
 
 ---
@@ -278,6 +185,6 @@ Electronic Sports  Mixed Parlay   Golf             Rainbow 6
 | Settle via `/pendingall` | Admins, Mod/Staff roles only |
 | Edit a bet | Bet owner, Admins, Staff |
 | Remove a bet | Bet owner, Admins, Staff |
-| `/edithistory` | Server Administrators only |
+| `/edithistory`, `/serversettings`, `/settimezone`, `/resethistory` | Server Administrators only |
 
 Staff roles recognized: `mod`, `moderator`, `staff`, `admin`

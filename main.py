@@ -81,7 +81,19 @@ async def send_to_telegram(text: str):
     except Exception as e:
         log.error(f"Failed to send to Telegram: {e}")
 
-DATA_FILE = "bets.json"
+BOT_DIR = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.path.join(BOT_DIR, "data")
+DATA_FILE_NAMES = (
+    "bets.json", "whale-track.json", "subs.json", "join_roles.json", "sunshine_results.json",
+    "nba_injury_posts.json", "nba_injury_snapshot.json", "nba_top20_posts.json", "translator_state.json",
+)
+os.makedirs(DATA_DIR, exist_ok=True)
+for _name in DATA_FILE_NAMES:
+    _old, _new = os.path.join(BOT_DIR, _name), os.path.join(DATA_DIR, _name)
+    if os.path.exists(_old) and not os.path.exists(_new):
+        os.replace(_old, _new)
+
+DATA_FILE = os.path.join(DATA_DIR, "bets.json")
 
 SPORTS_LIST = [
     "League", "Basketball", "CS2", "Val", "Dota", "American Football", "Tennis", "MMA",
@@ -108,7 +120,7 @@ for _entry in _wallet_names_raw.split(","):
 POLYMARKET_API = "https://data-api.polymarket.com/v2/activity"  
 POLYMARKET_MARKET_URL = "https://polymarket.com/event/{slug}"
 GAMMA_API = "https://gamma-api.polymarket.com/markets"
-WHALE_TRACK_FILE = "whale-track.json"
+WHALE_TRACK_FILE = os.path.join(DATA_DIR, "whale-track.json")
 
 
 POLYMARKET_CTF_EXCHANGE = "0x4bFb41d5B3570DeFd03C39a9A4D8dE6Bd8B8982E"
@@ -147,7 +159,7 @@ rpc_scheduled_alerts: set[str] = set()
 alerted_wallet_txs: set[str] = set()       
 rpc_alerted_txs: set[str] = set()          
 
-SECRET_PASSCODE: str = os.getenv("SECRET_PASSCODE", "6969")
+SECRET_PASSCODE: str = os.getenv("SECRET_PASSCODE", "").strip()
 secret_subscribers: set[int] = set()
 
 GODMODE_WALLET: str = os.getenv("GODMODE_WALLET", "")
@@ -165,7 +177,7 @@ if HADES_WALLET:
     WALLET_NAMES.setdefault(HADES_WALLET.lower(), "karlanthonytowns")
 
 PEDRO_WALLET: str = os.getenv("PEDRO_WALLET", "0xB19a070c65A28f2C7C6E6C81949304988C7C28Bd")
-PEDRO_PASSCODE: str = os.getenv("PEDRO_PASSCODE", "pedro")
+PEDRO_PASSCODE: str = os.getenv("PEDRO_PASSCODE", "").strip()
 PEDRO_GUILD_ID: int = int(os.getenv("PEDRO_GUILD_ID", "1537931448734973962"))
 PEDRO_CHANNEL_ID: int = int(os.getenv("PEDRO_CHANNEL_ID", "1547252135446708254"))
 
@@ -192,13 +204,13 @@ TRANSLATOR_AVATAR_PATHS = (
 )
 
 
-SUNSHINE_PASSCODE: str = os.getenv("SUNSHINE_PASSCODE", "sunny")
+SUNSHINE_PASSCODE: str = os.getenv("SUNSHINE_PASSCODE", "").strip()
 SUNSHINE_CHANNEL_ID = 1572521736568569968
 
 SUNSHINE_QUIET_SECONDS = 60
 sunshine_state = {"active": False}
 
-SUNSHINE_RESULTS_FILE = "sunshine_results.json"
+SUNSHINE_RESULTS_FILE = os.path.join(DATA_DIR, "sunshine_results.json")
 
 MODMAIL_SUPPORT_CHANNEL_ID = 1571631165742252052
 MODMAIL_INBOX_CHANNEL_ID = 1572038988842270771
@@ -206,7 +218,7 @@ MODMAIL_COOLDOWN_SECONDS = 120
 
 JOIN_ROLE_ID = 1571657448396427294
 JOIN_ROLE_DAYS = 17
-JOIN_ROLE_FILE = "join_roles.json"
+JOIN_ROLE_FILE = os.path.join(DATA_DIR, "join_roles.json")
 
 VERIFY_MEMBER_ROLE_ID = 1572536450648383532
 VERIFY_MIN_ACCOUNT_AGE_DAYS = 3
@@ -222,16 +234,16 @@ NBA_INJURY_CHANNEL_ID = 1572626546903093290
 NBA_TZ = ZoneInfo("America/New_York")
 NBA_DAILY_REPORT_TIME = datetime.time(12, 0, tzinfo=NBA_TZ)
 NBA_PREGAME_MINUTES = 60
-NBA_POSTED_FILE = "nba_injury_posts.json"
-NBA_SNAPSHOT_FILE = "nba_injury_snapshot.json"
+NBA_POSTED_FILE = os.path.join(DATA_DIR, "nba_injury_posts.json")
+NBA_SNAPSHOT_FILE = os.path.join(DATA_DIR, "nba_injury_snapshot.json")
 NBA_UPDATE_CHECK_MINUTES = 5
 ESPN_NBA_SCOREBOARD = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard"
 ESPN_NBA_INJURIES = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/injuries"
 # NBA Top 20 sims (lolmodel repo): posted an hour before the first tip, then kept current with injuries
 NBA_TOP20_CHANNEL_ID = int(os.getenv("NBA_TOP20_CHANNEL_ID", "1571908193104302131"))
 NBA_TOP20_URL = os.getenv("NBA_TOP20_URL", "https://lolmodel.vercel.app/nba_top20.json")
-NBA_TOP20_PASSWORD = os.getenv("NBA_SIMS_PASSWORD", "123")
-NBA_TOP20_FILE = "nba_top20_posts.json"
+NBA_TOP20_PASSWORD = os.getenv("NBA_SIMS_PASSWORD", "").strip()
+NBA_TOP20_FILE = os.path.join(DATA_DIR, "nba_top20_posts.json")
 NBA_TOP_SHOWN = 5                                  # picks posted; the rest of the list are replacements
 NBA_TOP20_REMOVE = {"out", "doubtful"}             # pulled from the list, next spare moves in
 NBA_TOP20_WARN = {"questionable", "day-to-day"}    # kept, flagged, alerted once per status
@@ -314,7 +326,7 @@ CRYPTO_ADDRESSES: dict[tuple[str, str], str] = {
 }
 ERC20_TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
 CRYPTO_MAX_BLOCK_SPAN = 500
-SUBS_FILE = "subs.json"
+SUBS_FILE = os.path.join(DATA_DIR, "subs.json")
 
 
 def _matching_wallet(wallets: list[str], wallet_lower: str) -> str | None:

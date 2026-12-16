@@ -4,3 +4,8 @@
 *.pem
 *.env
 *bets.json
+*.bak
+data/
+backups/
+keys/
+__pycache__/

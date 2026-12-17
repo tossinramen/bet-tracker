@@ -194,7 +194,6 @@ VERITAS_AVATAR_PATHS = (
     os.path.join(_BOT_DIR, "assets", "veritas.png"),
     os.path.join(_BOT_DIR, "veritas.png"),
 )
-VERITAS_WHOP_URL = "https://whop.com/vespera-sports/subscription-to-vespera-sports/"
 
 TRANSLATOR_BRAND_GUILD_ID = TRANSLATOR_GUILD_ID
 TRANSLATOR_BRAND_NAME = "번역하다"
@@ -247,9 +246,6 @@ NBA_TOP20_FILE = os.path.join(DATA_DIR, "nba_top20_posts.json")
 NBA_TOP_SHOWN = 5                                  # picks posted; the rest of the list are replacements
 NBA_TOP20_REMOVE = {"out", "doubtful"}             # pulled from the list, next spare moves in
 NBA_TOP20_WARN = {"questionable", "day-to-day"}    # kept, flagged, alerted once per status
-WHOP_API_KEY: str = os.getenv("WHOP_API_KEY", "").strip()
-
-WHOP_PRODUCT_ID: str = os.getenv("WHOP_PRODUCT_ID", "").strip()
 
 
 SUB_ROLE_ID = 1571634846533685359
@@ -1498,9 +1494,10 @@ async def rpc_listener() -> None:
     if not POLYGON_RPC_WS_URL:
         log.warning("No POLYGON_RPC_WS_URL in .env — RPC listener disabled. REST polling only.")
         return
-    if not await asyncio.get_event_loop().run_in_executor(None, rpc_endpoint_available):
-        log.warning("RPC listener disabled until a working Polygon RPC endpoint is configured.")
-        return
+    while not await asyncio.get_event_loop().run_in_executor(None, rpc_endpoint_available):
+        log.warning("Polygon RPC unavailable, so instant alerts are off for now (REST polling continues). "
+                    "Checking again in 10 minutes.")
+        await asyncio.sleep(600)
 
     all_tracked_lower = {w.lower() for w in TRACKED_WALLETS}
     godmode_lowers = {w.lower() for w in GODMODE_WALLETS}
@@ -3576,61 +3573,8 @@ async def apply_guild_branding(client: commands.Bot, guild_id: int, name: str, a
 
 
 
-WHOP_SUB_STATUSES = ("active", "trialing")
-WHOP_CACHE_SECONDS = 300
-_whop_cache: dict = {"at": 0.0, "subs": None}
-
-
-async def fetch_whop_subscribers(force: bool = False) -> list[dict]:
-    """Current Whop memberships as [{discord_id, username, method, since, status}].
-
-    discord_id is None for buyers who haven't linked Discord on Whop. Results are
-    cached briefly so paging through /submembers doesn't re-hit the API.
-    """
-    now = asyncio.get_running_loop().time()
-    if not force and _whop_cache["subs"] is not None and now - _whop_cache["at"] < WHOP_CACHE_SECONDS:
-        return _whop_cache["subs"]
-
-    headers = {"Authorization": f"Bearer {WHOP_API_KEY}"}
-    base_params: list[tuple[str, str]] = [("first", "100")]
-    base_params += [("statuses", s) for s in WHOP_SUB_STATUSES]
-    if WHOP_PRODUCT_ID:
-        base_params.append(("product_id", WHOP_PRODUCT_ID))
-
-    subs: list[dict] = []
-    cursor = None
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as session:
-        while True:
-            params = base_params + ([("after", cursor)] if cursor else [])
-            async with session.get("https://api.whop.com/api/v1/memberships", headers=headers, params=params) as resp:
-                if resp.status != 200:
-                    raise RuntimeError(f"Whop API returned {resp.status}: {(await resp.text())[:200]}")
-                body = await resp.json()
-
-            for m in body.get("data", []):
-                discord_acct = next(
-                    (a for a in m.get("external_accounts") or [] if a.get("platform") == "discord"), None
-                )
-                subs.append({
-                    "discord_id": discord_acct.get("external_id") if discord_acct else None,
-                    "username": discord_acct.get("username") if discord_acct else None,
-                    "method": "Whop",
-                    "since": m.get("created_at"),
-                    "status": m.get("status", "active"),
-                })
-
-            page = body.get("page_info") or {}
-            cursor = page.get("end_cursor")
-            if not page.get("has_next_page") or not cursor:
-                break
-
-    subs.sort(key=lambda s: s["since"] or "")
-    _whop_cache.update(at=now, subs=subs)
-    return subs
-
-
-def _whop_timestamp(iso: str | None) -> str:
-    """Render a Whop ISO timestamp as a Discord date, or '?' if missing."""
+def _discord_date(iso: str | None) -> str:
+    """Render an ISO timestamp as a Discord date, or '?' if missing."""
     if not iso:
         return "?"
     try:
@@ -4268,7 +4212,7 @@ async def _expire_subs() -> None:
 
 
 def crypto_subscribers() -> list[dict]:
-    """Active crypto/manual subs, in the same shape as fetch_whop_subscribers()."""
+    """Active crypto/manual subs: discord_id, username, method, since, status, expires."""
     now = _utcnow()
     return [
         {
@@ -4285,33 +4229,23 @@ def crypto_subscribers() -> list[dict]:
 
 
 async def load_all_subs() -> tuple[list[dict], str | None]:
-    """Whop + crypto/manual subs, oldest first, and a note if Whop was left out."""
+    """Crypto/manual subs, oldest first. The second value is kept for callers that show a note."""
     subs = crypto_subscribers()
-    note = None
-    if not WHOP_API_KEY:
-        note = "⚠️ Whop isn't connected (`WHOP_API_KEY` missing), so only crypto/manual subs are shown."
-    else:
-        try:
-            subs = list(await fetch_whop_subscribers()) + subs
-        except Exception as exc:
-            log.error("Whop fetch failed: %s", exc)
-            note = "⚠️ Couldn't reach Whop, so only crypto/manual subs are shown."
     subs.sort(key=lambda s: _parse_utc(s["since"]) if s["since"] else _utcnow())
-    return subs, note
+    return subs, None
 
 
 VERITAS_BLACK = discord.Color(0x010101)
 
 
 def build_subscribe_embed(user_id: int) -> discord.Embed:
-    description = (
-        f"**${SUB_PRICE_USD} for {SUB_PERIOD_DAYS} days.** Choose how you'd like to pay:\n\n"
-        "**Card (Whop):** after checkout, connect your Discord account on Whop so your sub is linked to you here.\n"
-    )
+    description = f"**${SUB_PRICE_USD} for {SUB_PERIOD_DAYS} days.**\n\n"
     networks = crypto_networks()
     if networks:
         names = ", ".join(CRYPTO_NETWORKS[n]["name"] for n in networks)
-        description += f"**Crypto:** USDT, USDC or the network's own coin on {names}."
+        description += f"Pay with crypto: USDT, USDC or the network's own coin on {names}."
+    else:
+        description += "Payments aren't set up yet."
     current = active_crypto_sub(user_id)
     if current:
         description += (
@@ -4324,7 +4258,6 @@ def build_subscribe_embed(user_id: int) -> discord.Embed:
 class SubscribeView(ui.View):
     def __init__(self):
         super().__init__(timeout=None)
-        self.add_item(ui.Button(label="Pay with Card (Whop)", style=discord.ButtonStyle.link, url=VERITAS_WHOP_URL))
         if crypto_ready():
             crypto_btn = ui.Button(label="Pay with Crypto", style=discord.ButtonStyle.secondary)
             crypto_btn.callback = self.pay_crypto
@@ -4557,7 +4490,7 @@ async def revokesub(interaction: discord.Interaction, user: discord.Member):
         await interaction.followup.send(f"🔕 Ended {user.mention}'s subscription and removed the role.", ephemeral=True)
     else:
         await interaction.followup.send(
-            f"{user.mention} has no active crypto/manual sub. Whop subs are managed on Whop.", ephemeral=True
+            f"{user.mention} has no active subscription.", ephemeral=True
         )
 
 
@@ -4572,8 +4505,6 @@ async def substats(interaction: discord.Interaction):
     by_method: dict[str, int] = {}
     for s in subs:
         by_method[s["method"]] = by_method.get(s["method"], 0) + 1
-    trialing = sum(1 for s in subs if s["status"] == "trialing")
-    unlinked = sum(1 for s in subs if not s["discord_id"])
 
     embed = discord.Embed(title="📊 Subscriber Stats", description=note, color=discord.Color(0x010101))
     embed.add_field(name="Total Subscribers", value=f"**{len(subs)}**", inline=False)
@@ -4582,10 +4513,6 @@ async def substats(interaction: discord.Interaction):
         value="\n".join(f"**{m}:** {n}" for m, n in sorted(by_method.items())) or "None",
         inline=False,
     )
-    if trialing:
-        embed.add_field(name="On Trial", value=str(trialing), inline=True)
-    if unlinked:
-        embed.add_field(name="No Discord Linked", value=str(unlinked), inline=True)
 
   
     unmatched = get_subs().get("unmatched", [])[-5:]
@@ -4595,12 +4522,12 @@ async def substats(interaction: discord.Interaction):
             value="\n".join(
                 f"[{_format_units(u['amount_units'], u.get('decimals', 6))} {u['token']}]"
                 f"({_explorer_url(u.get('network', 'polygon'), u['tx'])}) "
-                f"• {CRYPTO_NETWORKS[u.get('network', 'polygon')]['name']} • {_whop_timestamp(u['seen_at'])}"
+                f"• {CRYPTO_NETWORKS[u.get('network', 'polygon')]['name']} • {_discord_date(u['seen_at'])}"
                 for u in reversed(unmatched)
             ),
             inline=False,
         )
-    embed.set_footer(text="Whop refreshes every 5 minutes • crypto is live")
+    embed.set_footer(text="Live from the bot's payment records")
     await interaction.followup.send(embed=embed, ephemeral=True)
 
 
@@ -4617,12 +4544,11 @@ class SubMembersView(ui.View):
         start = self.page * self.PER_PAGE
         lines = []
         for i, s in enumerate(self.subs[start:start + self.PER_PAGE], start=start + 1):
-            who = f"<@{s['discord_id']}>" if s["discord_id"] else "*No Discord linked*"
+            who = f"<@{s['discord_id']}>"
             if s["username"]:
                 who += f" ({s['username']})"
-            trial = " • trial" if s["status"] == "trialing" else ""
-            until = f" • until {_whop_timestamp(s['expires'])}" if s.get("expires") else ""
-            lines.append(f"`{i}.` {who} • **{s['method']}** • {_whop_timestamp(s['since'])}{until}{trial}")
+            until = f" • until {_discord_date(s['expires'])}" if s.get("expires") else ""
+            lines.append(f"`{i}.` {who} • **{s['method']}** • {_discord_date(s['since'])}{until}")
         embed = discord.Embed(
             title=f"👥 Subscribers ({len(self.subs)})",
             description="\n".join(lines) or "No subscribers yet.",
@@ -4709,7 +4635,7 @@ async def help(interaction: discord.Interaction):
         embed.add_field(
             name="💳 Subscription",
             value=(
-                "⭐ **/subscribe**\nSubscribe to Veritas Sports by card (Whop) or crypto.\n\n"
+                "⭐ **/subscribe**\nSubscribe to Veritas Sports with crypto.\n\n"
                 "📊 **/substats** · 👥 **/submembers**\nADMIN ONLY: subscriber count and who's subscribed.\n\n"
                 "🎟️ **/grantsub** · 🔕 **/revokesub**\nADMIN ONLY: add or end a crypto/manual sub by hand."
             ),
@@ -5746,7 +5672,7 @@ def build_serverinfo_embeds(guild: discord.Guild) -> list[discord.Embed]:
     welcome.add_field(
         name="💳 Subscription",
         value=(
-            f"Run `/subscribe` in {subscribe}. Pay by card through Whop, or with crypto.\n"
+            f"Run `/subscribe` in {subscribe}. Pay with crypto (USDT, USDC and more on Polygon, Ethereum, BSC or Solana).\n"
             "*Free for a limited time while we finish setting everything up.*"
         ),
         inline=False,

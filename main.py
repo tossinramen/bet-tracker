@@ -259,6 +259,9 @@ NBA_FLOW_FILE = os.path.join(DATA_DIR, "nba_flow.json")
 NBA_FLOW_FIRST_HOUR = 9
 NBA_FLOW_MOVE_ALERT = 0.03
 NBA_FLOW_CHECK_MINUTES = 2
+NBA_FLOW_FINAL_MINUTES = 60
+NBA_FLOW_FINAL_EVERY_MINUTES = 20
+NBA_FLOW_HISTORY_FILE = os.path.join(DATA_DIR, "nba_flow_history.jsonl")
 GAMMA_EVENTS_API = "https://gamma-api.polymarket.com/events"
 POLYMARKET_TRADES_API = "https://data-api.polymarket.com/v2/trades"
 
@@ -6410,12 +6413,17 @@ def fetch_nba_moneylines(day: datetime.date) -> list[dict]:
             start_raw = market.get("gameStartTime") or event.get("startTime")
             if len(outcomes) != 2 or len(prices) != 2 or not start_raw:
                 continue
+            volumes = {"moneyline": 0.0, "spreads": 0.0, "totals": 0.0}
+            for m in event.get("markets", []):
+                if m.get("sportsMarketType") in volumes:
+                    volumes[m["sportsMarketType"]] += float(m.get("volumeNum") or m.get("volume") or 0)
             games.append({
                 "slug": event["slug"],
                 "title": market.get("question") or event.get("title", ""),
                 "condition": market["conditionId"],
                 "outcomes": outcomes,
                 "prices": prices,
+                "volumes": volumes,
                 "start": _parse_gamma_time(start_raw),
             })
         if len(page) < 100:
@@ -6477,13 +6485,26 @@ def _flow_move(delta: float) -> str:
     return f"{'▲' if cents > 0 else '▼'} {abs(cents):.1f}¢"
 
 
-def build_nba_flow_embed(game: dict, st: dict, today_vol: list[float], recent_vol: list[float], alert: bool) -> discord.Embed:
+NBA_FLOW_VOLUME_LABELS = (("moneyline", "Moneyline"), ("spreads", "Spread"), ("totals", "Total"))
+
+
+def _vol_change(delta: float) -> str:
+    if delta >= 0.5:
+        return f"🔺 +{_usd_short(delta)}"
+    if delta <= -0.5:
+        return f"🔻 -{_usd_short(-delta)}"
+    return "➖ $0"
+
+
+def build_nba_flow_embed(game: dict, st: dict, side_today: list[float], side_recent: list[float], kind: str) -> discord.Embed:
+    """One game's card. Volume is Polymarket's own figure (it matches the site); the
+    per-side split is money traded on each moneyline side since midnight ET."""
     start_ts = int(game["start"].timestamp())
     e = discord.Embed(
         title=game["title"],
         url=f"https://polymarket.com/event/{game['slug']}",
         description=f"Tip-off <t:{start_ts}:t> (<t:{start_ts}:R>)",
-        colour=0xF0A030 if alert else 0x1D428A,
+        colour={"hourly": 0x1D428A, "final": 0x8E44AD, "move": 0xF0A030}[kind],
     )
     for i, name in enumerate(game["outcomes"]):
         p = game["prices"][i]
@@ -6493,11 +6514,28 @@ def build_nba_flow_embed(game: dict, st: dict, today_vol: list[float], recent_vo
             value=(
                 f"**{p * 100:.1f}¢** ({odds})\n"
                 f"{_flow_move(p - st['last_post'][i])} since last update\n"
-                f"{_flow_move(p - st['open'][i])} today\n"
-                f"Vol **{_usd_short(recent_vol[i])}** since last · **{_usd_short(today_vol[i])}** today"
+                f"{_flow_move(p - st['open'][i])} today"
             ),
             inline=True,
         )
+    last_vol = st.get("last_volumes") or {}
+    e.add_field(
+        name="Total volume",
+        value="\n".join(
+            f"{label}: **{_usd_short(game['volumes'][key])}** ({_vol_change(game['volumes'][key] - last_vol.get(key, game['volumes'][key]))})"
+            for key, label in NBA_FLOW_VOLUME_LABELS
+        ),
+        inline=False,
+    )
+    total = sum(side_today) or 1
+    e.add_field(
+        name="Moneyline money in today",
+        value=" · ".join(
+            f"{name} **{_usd_short(side_today[i])}** ({side_today[i] / total:.0%}) ({_vol_change(side_recent[i])})"
+            for i, name in enumerate(game["outcomes"])
+        ),
+        inline=False,
+    )
     return e
 
 
@@ -6516,10 +6554,21 @@ def _save_nba_flow(state: dict) -> None:
     os.replace(tmp, NBA_FLOW_FILE)
 
 
+def _record_nba_flow(entries: list[dict]) -> None:
+    """Append to the flow history (one JSON object per line), kept for spotting trends."""
+    if not entries:
+        return
+    with open(NBA_FLOW_HISTORY_FILE, "a", encoding="utf-8") as f:
+        for entry in entries:
+            f.write(json.dumps(entry) + "\n")
+
+
 async def run_nba_flow(force: bool = False) -> int:
-    """Hourly market-flow posts for every NBA game today until tip-off, plus an alert
-    whenever a line moves NBA_FLOW_MOVE_ALERT or more since its last post. force posts
-    every upcoming game now. Returns how many games were posted."""
+    """NBA market flow for every game today until tip-off: an hourly post for all games
+    from NBA_FLOW_FIRST_HOUR, a post every NBA_FLOW_FINAL_EVERY_MINUTES for a game in its
+    last NBA_FLOW_FINAL_MINUTES, and an alert when a line moves NBA_FLOW_MOVE_ALERT since
+    its last post. Every check is recorded. force posts every upcoming game now.
+    Returns how many game cards were posted."""
     loop = asyncio.get_running_loop()
     now = datetime.datetime.now(NBA_TZ)
     now_ts = int(now.timestamp())
@@ -6530,46 +6579,65 @@ async def run_nba_flow(force: bool = False) -> int:
 
     games = await loop.run_in_executor(None, fetch_nba_moneylines, now.date())
     upcoming = [g for g in games if g["start"] > now]
+    _record_nba_flow([
+        {"ts": now_ts, "day": state["day"], "slug": g["slug"], "title": g["title"], "start": g["start"].isoformat(),
+         "outcomes": g["outcomes"], "prices": g["prices"], "volumes": g["volumes"]}
+        for g in upcoming
+    ])
+
     trades: dict[str, list[dict]] = {}
     for g in upcoming:
         if g["slug"] not in state["games"]:
             trades[g["slug"]] = await loop.run_in_executor(None, fetch_market_trades, g["condition"], midnight)
             opening = _nba_flow_opening_prices(trades[g["slug"]], g["outcomes"], g["prices"])
             state["games"][g["slug"]] = {"open": opening, "last_post": list(opening), "last_post_ts": midnight}
+        state["games"][g["slug"]].setdefault("last_volumes", dict(g["volumes"]))
 
     hour_key = now.strftime("%Y-%m-%dT%H")
     in_window = now.hour >= NBA_FLOW_FIRST_HOUR
     hourly = force or (in_window and state.get("last_hourly") != hour_key)
+    batches: list[tuple[str, list[dict]]] = []
     if hourly:
-        due = upcoming
-    elif in_window:
-        due = [g for g in upcoming
-               if max(abs(g["prices"][i] - state["games"][g["slug"]]["last_post"][i]) for i in (0, 1))
-               >= NBA_FLOW_MOVE_ALERT - 1e-9]
+        batches.append(("hourly", upcoming))
     else:
-        due = []
+        final = [g for g in upcoming
+                 if (g["start"] - now).total_seconds() <= NBA_FLOW_FINAL_MINUTES * 60
+                 and now_ts - state["games"][g["slug"]]["last_post_ts"] >= NBA_FLOW_FINAL_EVERY_MINUTES * 60 - 60]
+        moved = [g for g in upcoming if in_window and g not in final
+                 and max(abs(g["prices"][i] - state["games"][g["slug"]]["last_post"][i]) for i in (0, 1))
+                 >= NBA_FLOW_MOVE_ALERT - 1e-9]
+        batches += [("final", final), ("move", moved)]
 
-    if due:
-        embeds = []
+    when = f"{now.hour % 12 or 12}:{now:%M} {now:%p} ET"
+    headers = {
+        "hourly": f"## NBA Market Flow · {when}",
+        "final": f"## NBA Market Flow · tip-off within the hour · {when}",
+        "move": f"## Line move: {NBA_FLOW_MOVE_ALERT * 100:.0f}¢ or more since the last update · {when}",
+    }
+    posted = 0
+    for kind, due in batches:
+        if not due:
+            continue
+        embeds, records = [], []
         for g in due:
             st = state["games"][g["slug"]]
             rows = trades.get(g["slug"])
             if rows is None:
                 rows = await loop.run_in_executor(None, fetch_market_trades, g["condition"], midnight)
-            today_vol, recent_vol = nba_flow_volume(rows, g["outcomes"], st["last_post_ts"])
-            embeds.append(build_nba_flow_embed(g, st, today_vol, recent_vol, alert=not hourly))
-            st.update(last_post=list(g["prices"]), last_post_ts=now_ts)
-        when = f"{now.hour % 12 or 12}:{now:%M} {now:%p} ET"
-        header = (f"## 📊 NBA Market Flow · {when}" if hourly
-                  else f"## 📈 Line move: {NBA_FLOW_MOVE_ALERT * 100:.0f}¢ or more since the last update")
-        footer = "Prices and volume from Polymarket · volume is USD traded on each side"
-        embeds[-1].set_footer(text=footer)
-        await _send_nba_embeds(header, embeds, channel_id=NBA_FLOW_CHANNEL_ID)
+            side_today, side_recent = nba_flow_volume(rows, g["outcomes"], st["last_post_ts"])
+            embeds.append(build_nba_flow_embed(g, st, side_today, side_recent, kind))
+            records.append({"ts": now_ts, "day": state["day"], "slug": g["slug"], "posted": kind,
+                            "prices": g["prices"], "volumes": g["volumes"], "side_today": side_today})
+            st.update(last_post=list(g["prices"]), last_post_ts=now_ts, last_volumes=dict(g["volumes"]))
+        embeds[-1].set_footer(text="From Polymarket · total volume matches the site; money in = USD traded on each side since midnight ET")
+        await _send_nba_embeds(headers[kind], embeds, channel_id=NBA_FLOW_CHANNEL_ID)
+        _record_nba_flow(records)
+        posted += len(due)
 
     if hourly and not force:
         state["last_hourly"] = hour_key
     _save_nba_flow(state)
-    return len(due)
+    return posted
 
 
 @tasks.loop(minutes=NBA_FLOW_CHECK_MINUTES)

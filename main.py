@@ -126,12 +126,19 @@ WHALE_TRACK_FILE = os.path.join(DATA_DIR, "whale-track.json")
 POLYMARKET_CTF_EXCHANGE = "0x4bFb41d5B3570DeFd03C39a9A4D8dE6Bd8B8982E"
 POLYMARKET_NEG_RISK_EXCHANGE = "0xC5d563A36AE78145C45a50134d48A1215220f80a"
 POLYMARKET_CTF_EXCHANGE_V2 = "0xE111180000d2663c0091e4f400237545B87b996B"
+POLYMARKET_V2_EXCHANGES = [
+    POLYMARKET_CTF_EXCHANGE_V2,
+    "0xe2222d279d744050d28e00520010520000310f59",
+    "0xe3333700ca9d93003f00f0f71f8515005f6c00aa",
+]
+POLYMARKET_V2_EXCHANGES_LOWER = {a.lower() for a in POLYMARKET_V2_EXCHANGES}
 POLYGON_RPC_WS_URL: str = os.getenv("POLYGON_RPC_WS_URL", "").strip()
 
 POLYGON_RPC_HTTP_URL: str = (
     POLYGON_RPC_WS_URL.replace("wss://", "https://").replace("ws://", "http://")
     if POLYGON_RPC_WS_URL else ""
 )
+POLYGON_PUBLIC_RPC_URL = os.getenv("POLYGON_PUBLIC_RPC_URL", "").strip() or "https://polygon-bor-rpc.publicnode.com"
 RPC_BACKFILL_INTERVAL: float = float(os.getenv("RPC_BACKFILL_INTERVAL", "30"))
 RPC_BACKFILL_BLOCKS: int = int(os.getenv("RPC_BACKFILL_BLOCKS", "40"))
 
@@ -229,7 +236,7 @@ RAID_JOIN_WINDOW_SECONDS = 60
 RAID_CALM_MINUTES = 10
 RAID_ALERT_CHANNEL_ID = 1572038988842270771
 
-NBA_INJURY_CHANNEL_ID = 1572626546903093290
+NBA_INJURY_CHANNEL_ID = 1584885136145645679
 NBA_TZ = ZoneInfo("America/New_York")
 NBA_DAILY_REPORT_TIME = datetime.time(12, 0, tzinfo=NBA_TZ)
 NBA_PREGAME_MINUTES = 60
@@ -246,6 +253,14 @@ NBA_TOP20_FILE = os.path.join(DATA_DIR, "nba_top20_posts.json")
 NBA_TOP_SHOWN = 5                                  # picks posted; the rest of the list are replacements
 NBA_TOP20_REMOVE = {"out", "doubtful"}             # pulled from the list, next spare moves in
 NBA_TOP20_WARN = {"questionable", "day-to-day"}    # kept, flagged, alerted once per status
+NBA_FLOW_GUILD_ID = 1584884015004131411
+NBA_FLOW_CHANNEL_ID = 1584884015612043317
+NBA_FLOW_FILE = os.path.join(DATA_DIR, "nba_flow.json")
+NBA_FLOW_FIRST_HOUR = 9
+NBA_FLOW_MOVE_ALERT = 0.03
+NBA_FLOW_CHECK_MINUTES = 2
+GAMMA_EVENTS_API = "https://gamma-api.polymarket.com/events"
+POLYMARKET_TRADES_API = "https://data-api.polymarket.com/v2/trades"
 
 
 SUB_ROLE_ID = 1571634846533685359
@@ -265,7 +280,7 @@ CRYPTO_NATIVE_MIN_RATIO = 0.97
 CRYPTO_NETWORKS: dict[str, dict] = {
     "polygon": {
         "name": "Polygon", "kind": "evm", "block_time": 2, "confirmations": 5,
-        "rpc": POLYGON_RPC_HTTP_URL or "https://polygon-bor-rpc.publicnode.com",
+        "rpc": POLYGON_PUBLIC_RPC_URL,
         "explorer": "https://polygonscan.com/tx/",
         "tokens": {
             "USDT": ("0xc2132d05d31c914a87c6611c10748aeb04b58e8f", 6),
@@ -1222,7 +1237,7 @@ async def _handle_rpc_log_event(
 
     matched = False
     for wallet_lower in all_wallets_lower:
-        if contract == POLYMARKET_CTF_EXCHANGE_V2.lower() and wallet_lower != maker:
+        if contract in POLYMARKET_V2_EXCHANGES_LOWER and wallet_lower != maker:
             continue
         if wallet_lower not in (maker, taker):
             continue
@@ -1265,10 +1280,10 @@ async def _handle_rpc_log_event(
 
 
 def _rpc_post(payload: dict, timeout: int = 8) -> dict:
-    if not POLYGON_RPC_HTTP_URL:
-        return {}
+    """Wide eth_getLogs searches for the backfill. Uses the public RPC: Alchemy's free
+    plan rejects log searches over more than 10 blocks."""
     try:
-        resp = requests.post(POLYGON_RPC_HTTP_URL, json=payload, timeout=timeout)
+        resp = requests.post(POLYGON_PUBLIC_RPC_URL, json=payload, timeout=timeout)
         return resp.json()
     except Exception as exc:
         log.debug("Polygon RPC HTTP request failed: %s", exc)
@@ -1522,7 +1537,7 @@ async def rpc_listener() -> None:
             "topics": [ORDER_FILLED_TOPIC, None, None, wallet_topics],
         },
         {
-            "address": POLYMARKET_CTF_EXCHANGE_V2,
+            "address": POLYMARKET_V2_EXCHANGES,
             "topics": [ORDER_FILLED_V2_TOPIC, None, wallet_topics],
         },
     ]
@@ -2227,6 +2242,10 @@ class MyBot(commands.Bot):
                     await self.tree.sync(guild=translator_guild)
                 except Exception as e:
                     log.error(f"Translator command sync failed (is the bot in server {translator_guild.id}?): {e}")
+            try:
+                await self.tree.sync(guild=discord.Object(NBA_FLOW_GUILD_ID))
+            except Exception as e:
+                log.error(f"NBA flow command sync failed (is the bot in server {NBA_FLOW_GUILD_ID}?): {e}")
         except Exception as e:
             log.error(f"Setup Hook Error: {e}")
 
@@ -2306,6 +2325,7 @@ class MyBot(commands.Bot):
         if not nba_daily_injury_loop.is_running(): nba_daily_injury_loop.start()
         if not nba_pregame_injury_loop.is_running(): nba_pregame_injury_loop.start()
         if not nba_injury_update_loop.is_running(): nba_injury_update_loop.start()
+        if not nba_flow_loop.is_running(): nba_flow_loop.start()
         if not nba_top20_loop.is_running(): nba_top20_loop.start()
 
         seed_wallets = list(TRACKED_WALLETS) + GODMODE_WALLETS + [HADES_WALLET, PEDRO_WALLET]
@@ -5853,10 +5873,10 @@ async def send_nba_report(header: str, games: list[dict]) -> None:
     await _send_nba_embeds(header, embeds)
 
 
-async def _send_nba_embeds(header: str, embeds: list[discord.Embed]) -> None:
-    """Send embeds to the injury channel, splitting across messages to stay inside
-    Discord's limits (10 embeds and 6000 characters per message)."""
-    channel = bot.get_channel(NBA_INJURY_CHANNEL_ID) or await bot.fetch_channel(NBA_INJURY_CHANNEL_ID)
+async def _send_nba_embeds(header: str, embeds: list[discord.Embed], channel_id: int = NBA_INJURY_CHANNEL_ID) -> None:
+    """Send embeds to a channel (the injury channel by default), splitting across messages
+    to stay inside Discord's limits (10 embeds and 6000 characters per message)."""
+    channel = bot.get_channel(channel_id) or await bot.fetch_channel(channel_id)
     batch, size, first = [], 0, True
     for embed in embeds:
         if batch and (len(batch) == 10 or size + len(embed) > 5500):
@@ -5969,7 +5989,7 @@ async def nba_pregame_injury_loop() -> None:
 
 
 @bot.tree.command(name="nbainjury", description="ADMIN ONLY: Post an NBA injury report now")
-@app_commands.guilds(discord.Object(VERITAS_GUILD_ID))
+@app_commands.guilds(discord.Object(NBA_FLOW_GUILD_ID))
 @app_commands.default_permissions(administrator=True)
 @app_commands.describe(report="Which report to post (default: today's full slate)")
 @app_commands.choices(report=[
@@ -6359,6 +6379,221 @@ def build_nba_tracker_embed(rows: list[dict]) -> discord.Embed:
     e.set_footer(text="1u flat per pick at the posted price | record is W-L-push; a player who leaves before "
                       "the 2nd half is a push (0u)")
     return e
+
+
+def _parse_gamma_time(raw: str) -> datetime.datetime:
+    """Gamma sends times like "2026-12-23T00:00:00Z" or "2026-12-23 00:00:00+00"."""
+    s = raw.strip().replace("Z", "+00:00")
+    if re.search(r"[+-]\d\d$", s):
+        s += ":00"
+    return datetime.datetime.fromisoformat(s)
+
+
+def fetch_nba_moneylines(day: datetime.date) -> list[dict]:
+    """That ET date's NBA games on Polymarket, each with its moneyline market."""
+    pattern = re.compile(rf"^nba-[a-z]+-[a-z]+-{day.isoformat()}$")
+    games, offset = [], 0
+    while True:
+        resp = requests.get(GAMMA_EVENTS_API, params={"tag_slug": "nba", "closed": "false", "limit": 100, "offset": offset},
+                            timeout=20)
+        resp.raise_for_status()
+        page = resp.json()
+        for event in page:
+            if not pattern.match(event.get("slug", "")):
+                continue
+            market = next((m for m in event.get("markets", [])
+                           if m.get("sportsMarketType") == "moneyline" or m.get("slug") == event["slug"]), None)
+            if not market:
+                continue
+            outcomes = json.loads(market.get("outcomes") or "[]")
+            prices = [float(p) for p in json.loads(market.get("outcomePrices") or "[]")]
+            start_raw = market.get("gameStartTime") or event.get("startTime")
+            if len(outcomes) != 2 or len(prices) != 2 or not start_raw:
+                continue
+            games.append({
+                "slug": event["slug"],
+                "title": market.get("question") or event.get("title", ""),
+                "condition": market["conditionId"],
+                "outcomes": outcomes,
+                "prices": prices,
+                "start": _parse_gamma_time(start_raw),
+            })
+        if len(page) < 100:
+            break
+        offset += 100
+    return sorted(games, key=lambda g: g["start"])
+
+
+def fetch_market_trades(condition: str, since_ts: int, max_pages: int = 40) -> list[dict]:
+    """The market's trades since since_ts. The API ignores a start time, so page from the
+    newest trade backwards and stop once past it."""
+    rows, cursor = [], None
+    for _ in range(max_pages):
+        params = {"condition": condition, "limit": 500}
+        if cursor:
+            params["cursor"] = cursor
+        resp = requests.get(POLYMARKET_TRADES_API, params=params, timeout=20)
+        resp.raise_for_status()
+        body = resp.json()
+        page = body.get("data", [])
+        rows.extend(r for r in page if int(r["timestamp"]) >= since_ts)
+        cursor = (body.get("pagination") or {}).get("next_cursor")
+        if not cursor or not page or min(int(r["timestamp"]) for r in page) < since_ts:
+            break
+    return rows
+
+
+def nba_flow_volume(rows: list[dict], outcomes: list[str], recent_since: int) -> tuple[list[float], list[float]]:
+    """USD traded on each side: over all the given trades, and since recent_since."""
+    total, recent = [0.0, 0.0], [0.0, 0.0]
+    for r in rows:
+        if r.get("outcome") not in outcomes:
+            continue
+        i = outcomes.index(r["outcome"])
+        usd = float(r["size"]) * float(r["price"])
+        total[i] += usd
+        if int(r["timestamp"]) >= recent_since:
+            recent[i] += usd
+    return total, recent
+
+
+def _nba_flow_opening_prices(rows: list[dict], outcomes: list[str], fallback: list[float]) -> list[float]:
+    """Both sides' prices at the day's first trade, or the current prices if none yet."""
+    first = min((r for r in rows if r.get("outcome") in outcomes), key=lambda r: int(r["timestamp"]), default=None)
+    if first is None:
+        return list(fallback)
+    p = float(first["price"])
+    return [p, 1 - p] if first["outcome"] == outcomes[0] else [1 - p, p]
+
+
+def _usd_short(v: float) -> str:
+    return f"${v / 1000:.1f}K" if v >= 1000 else f"${v:,.0f}"
+
+
+def _flow_move(delta: float) -> str:
+    cents = delta * 100
+    if abs(cents) < 0.05:
+        return "• 0.0¢"
+    return f"{'▲' if cents > 0 else '▼'} {abs(cents):.1f}¢"
+
+
+def build_nba_flow_embed(game: dict, st: dict, today_vol: list[float], recent_vol: list[float], alert: bool) -> discord.Embed:
+    start_ts = int(game["start"].timestamp())
+    e = discord.Embed(
+        title=game["title"],
+        url=f"https://polymarket.com/event/{game['slug']}",
+        description=f"Tip-off <t:{start_ts}:t> (<t:{start_ts}:R>)",
+        colour=0xF0A030 if alert else 0x1D428A,
+    )
+    for i, name in enumerate(game["outcomes"]):
+        p = game["prices"][i]
+        odds = f"{1 / p:.2f}x" if p > 0 else "—"
+        e.add_field(
+            name=name,
+            value=(
+                f"**{p * 100:.1f}¢** ({odds})\n"
+                f"{_flow_move(p - st['last_post'][i])} since last update\n"
+                f"{_flow_move(p - st['open'][i])} today\n"
+                f"Vol **{_usd_short(recent_vol[i])}** since last · **{_usd_short(today_vol[i])}** today"
+            ),
+            inline=True,
+        )
+    return e
+
+
+def _load_nba_flow() -> dict:
+    try:
+        with open(NBA_FLOW_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _save_nba_flow(state: dict) -> None:
+    tmp = NBA_FLOW_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(state, f, indent=2)
+    os.replace(tmp, NBA_FLOW_FILE)
+
+
+async def run_nba_flow(force: bool = False) -> int:
+    """Hourly market-flow posts for every NBA game today until tip-off, plus an alert
+    whenever a line moves NBA_FLOW_MOVE_ALERT or more since its last post. force posts
+    every upcoming game now. Returns how many games were posted."""
+    loop = asyncio.get_running_loop()
+    now = datetime.datetime.now(NBA_TZ)
+    now_ts = int(now.timestamp())
+    midnight = int(datetime.datetime.combine(now.date(), datetime.time(), NBA_TZ).timestamp())
+    state = _load_nba_flow()
+    if state.get("day") != now.date().isoformat():
+        state = {"day": now.date().isoformat(), "games": {}, "last_hourly": None}
+
+    games = await loop.run_in_executor(None, fetch_nba_moneylines, now.date())
+    upcoming = [g for g in games if g["start"] > now]
+    trades: dict[str, list[dict]] = {}
+    for g in upcoming:
+        if g["slug"] not in state["games"]:
+            trades[g["slug"]] = await loop.run_in_executor(None, fetch_market_trades, g["condition"], midnight)
+            opening = _nba_flow_opening_prices(trades[g["slug"]], g["outcomes"], g["prices"])
+            state["games"][g["slug"]] = {"open": opening, "last_post": list(opening), "last_post_ts": midnight}
+
+    hour_key = now.strftime("%Y-%m-%dT%H")
+    in_window = now.hour >= NBA_FLOW_FIRST_HOUR
+    hourly = force or (in_window and state.get("last_hourly") != hour_key)
+    if hourly:
+        due = upcoming
+    elif in_window:
+        due = [g for g in upcoming
+               if max(abs(g["prices"][i] - state["games"][g["slug"]]["last_post"][i]) for i in (0, 1))
+               >= NBA_FLOW_MOVE_ALERT - 1e-9]
+    else:
+        due = []
+
+    if due:
+        embeds = []
+        for g in due:
+            st = state["games"][g["slug"]]
+            rows = trades.get(g["slug"])
+            if rows is None:
+                rows = await loop.run_in_executor(None, fetch_market_trades, g["condition"], midnight)
+            today_vol, recent_vol = nba_flow_volume(rows, g["outcomes"], st["last_post_ts"])
+            embeds.append(build_nba_flow_embed(g, st, today_vol, recent_vol, alert=not hourly))
+            st.update(last_post=list(g["prices"]), last_post_ts=now_ts)
+        when = f"{now.hour % 12 or 12}:{now:%M} {now:%p} ET"
+        header = (f"## 📊 NBA Market Flow · {when}" if hourly
+                  else f"## 📈 Line move: {NBA_FLOW_MOVE_ALERT * 100:.0f}¢ or more since the last update")
+        footer = "Prices and volume from Polymarket · volume is USD traded on each side"
+        embeds[-1].set_footer(text=footer)
+        await _send_nba_embeds(header, embeds, channel_id=NBA_FLOW_CHANNEL_ID)
+
+    if hourly and not force:
+        state["last_hourly"] = hour_key
+    _save_nba_flow(state)
+    return len(due)
+
+
+@tasks.loop(minutes=NBA_FLOW_CHECK_MINUTES)
+async def nba_flow_loop() -> None:
+    try:
+        await run_nba_flow()
+    except Exception as exc:
+        log.error("NBA market flow check failed: %s", exc)
+
+
+@bot.tree.command(name="nbaflow", description="ADMIN ONLY: Post the NBA market flow for today's games now")
+@app_commands.guilds(discord.Object(NBA_FLOW_GUILD_ID))
+@app_commands.default_permissions(administrator=True)
+@admin_or_superuser()
+async def nbaflow(interaction: discord.Interaction):
+    await interaction.response.defer(ephemeral=True)
+    try:
+        posted = await run_nba_flow(force=True)
+    except Exception as exc:
+        log.error("On-demand NBA market flow failed: %s", exc)
+        return await interaction.followup.send("❌ Couldn't build the market flow right now. Try again in a minute.", ephemeral=True)
+    if not posted:
+        return await interaction.followup.send("No NBA games left to tip off today.", ephemeral=True)
+    await interaction.followup.send(f"✅ Posted {posted} game(s) in <#{NBA_FLOW_CHANNEL_ID}>.", ephemeral=True)
 
 
 @bot.tree.command(name="sunshine", description="⚙️ Advanced settings")

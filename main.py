@@ -6392,6 +6392,34 @@ def _parse_gamma_time(raw: str) -> datetime.datetime:
     return datetime.datetime.fromisoformat(s)
 
 
+def _nba_main_line(markets: list[dict], kind: str) -> dict | None:
+    """The spread or total line closest to even money (the main line); the busier one
+    wins a tie. "line" applies to the first outcome."""
+    best = None
+    for m in markets:
+        if m.get("sportsMarketType") != kind or m.get("line") is None:
+            continue
+        try:
+            outcomes = json.loads(m.get("outcomes") or "[]")
+            prices = [float(x) for x in json.loads(m.get("outcomePrices") or "[]")]
+        except (TypeError, ValueError):
+            continue
+        if len(outcomes) != 2 or len(prices) != 2 or not 0.02 < prices[0] < 0.98:
+            continue
+        rank = (abs(prices[0] - 0.5), -float(m.get("volumeNum") or 0))
+        if best is None or rank < best[0]:
+            best = (rank, {"line": float(m["line"]), "outcomes": outcomes, "prices": prices})
+    return best[1] if best else None
+
+
+def _nba_spread_for(spread: dict | None, first_team: str) -> dict | None:
+    """Add first_line: the spread from the first-listed team's side, so a line that's
+    listed from the other team's side compares equal."""
+    if spread:
+        spread["first_line"] = spread["line"] if spread["outcomes"][0] == first_team else -spread["line"]
+    return spread
+
+
 def fetch_nba_moneylines(day: datetime.date) -> list[dict]:
     """That ET date's NBA games on Polymarket, each with its moneyline market."""
     pattern = re.compile(rf"^nba-[a-z]+-[a-z]+-{day.isoformat()}$")
@@ -6417,13 +6445,17 @@ def fetch_nba_moneylines(day: datetime.date) -> list[dict]:
             for m in event.get("markets", []):
                 if m.get("sportsMarketType") in volumes:
                     volumes[m["sportsMarketType"]] += float(m.get("volumeNum") or m.get("volume") or 0)
+            abbrevs = event["slug"].split("-")[1:3]
             games.append({
                 "slug": event["slug"],
                 "title": market.get("question") or event.get("title", ""),
                 "condition": market["conditionId"],
                 "outcomes": outcomes,
+                "abbrevs": {outcomes[0]: abbrevs[0].upper(), outcomes[1]: abbrevs[1].upper()},
                 "prices": prices,
                 "volumes": volumes,
+                "spread": _nba_spread_for(_nba_main_line(event.get("markets", []), "spreads"), outcomes[0]),
+                "total": _nba_main_line(event.get("markets", []), "totals"),
                 "start": _parse_gamma_time(start_raw),
             })
         if len(page) < 100:
@@ -6518,6 +6550,24 @@ def build_nba_flow_embed(game: dict, st: dict, side_today: list[float], side_rec
             ),
             inline=True,
         )
+    last_lines = st.get("last_lines") or {}
+    lines = []
+    spread = game.get("spread")
+    if spread:
+        team0, team1 = (game["abbrevs"].get(t, t) for t in spread["outcomes"])
+        moved = last_lines.get("spread")
+        first = game["abbrevs"].get(game["outcomes"][0], game["outcomes"][0])
+        was = f" (was {first} {moved:+g})" if moved is not None and moved != spread["first_line"] else ""
+        lines.append(f"Spread: **{team0} {spread['line']:+g}** ({spread['prices'][0] * 100:.1f}¢) · "
+                     f"**{team1} {-spread['line']:+g}** ({spread['prices'][1] * 100:.1f}¢){was}")
+    total_line = game.get("total")
+    if total_line:
+        moved = last_lines.get("total")
+        was = f" (was {moved:g})" if moved is not None and moved != total_line["line"] else ""
+        lines.append(f"Total: **O {total_line['line']:g}** ({total_line['prices'][0] * 100:.1f}¢) · "
+                     f"**U {total_line['line']:g}** ({total_line['prices'][1] * 100:.1f}¢){was}")
+    if lines:
+        e.add_field(name="Main lines", value="\n".join(lines), inline=False)
     last_vol = st.get("last_volumes") or {}
     e.add_field(
         name="Total volume",
@@ -6581,7 +6631,8 @@ async def run_nba_flow(force: bool = False) -> int:
     upcoming = [g for g in games if g["start"] > now]
     _record_nba_flow([
         {"ts": now_ts, "day": state["day"], "slug": g["slug"], "title": g["title"], "start": g["start"].isoformat(),
-         "outcomes": g["outcomes"], "prices": g["prices"], "volumes": g["volumes"]}
+         "outcomes": g["outcomes"], "prices": g["prices"], "volumes": g["volumes"],
+         "spread": g.get("spread"), "total": g.get("total")}
         for g in upcoming
     ])
 
@@ -6628,7 +6679,9 @@ async def run_nba_flow(force: bool = False) -> int:
             embeds.append(build_nba_flow_embed(g, st, side_today, side_recent, kind))
             records.append({"ts": now_ts, "day": state["day"], "slug": g["slug"], "posted": kind,
                             "prices": g["prices"], "volumes": g["volumes"], "side_today": side_today})
-            st.update(last_post=list(g["prices"]), last_post_ts=now_ts, last_volumes=dict(g["volumes"]))
+            st.update(last_post=list(g["prices"]), last_post_ts=now_ts, last_volumes=dict(g["volumes"]),
+                      last_lines={"spread": g["spread"]["first_line"] if g.get("spread") else None,
+                                  "total": g["total"]["line"] if g.get("total") else None})
         embeds[-1].set_footer(text="From Polymarket · total volume matches the site; money in = USD traded on each side since midnight ET")
         await _send_nba_embeds(headers[kind], embeds, channel_id=NBA_FLOW_CHANNEL_ID)
         _record_nba_flow(records)

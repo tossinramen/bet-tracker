@@ -6586,12 +6586,28 @@ def _kalshi_events(series: str) -> list[dict]:
 
 
 def _kalshi_price(market: dict) -> float | None:
-    """Midpoint of the bid and ask, or the last trade if the book is one-sided."""
-    bid, ask = float(market.get("yes_bid_dollars") or 0), float(market.get("yes_ask_dollars") or 0)
-    if bid > 0 and ask > 0:
-        return (bid + ask) / 2
+    """The YES ask (what it costs to buy, as Kalshi shows it), or the last trade if
+    nobody is selling."""
+    ask = float(market.get("yes_ask_dollars") or 0)
+    if 0 < ask < 1:
+        return ask
     last = float(market.get("last_price_dollars") or 0)
     return last or None
+
+
+def _kalshi_no_price(market: dict) -> float | None:
+    """The NO ask: one minus the YES bid."""
+    bid = float(market.get("yes_bid_dollars") or 0)
+    if 0 < bid < 1:
+        return 1 - bid
+    yes = _kalshi_price(market)
+    return 1 - yes if yes else None
+
+
+def kalshi_payout(price: float) -> float:
+    """Kalshi's payout multiplier after its trading fee (7% x price x (1 - price) per
+    contract), matching the "1.93x" Kalshi shows."""
+    return 1 / (price + 0.07 * price * (1 - price))
 
 
 def _kalshi_main_line(markets: list[dict], kind: str, code_to_outcome: dict[str, str]) -> dict | None:
@@ -6599,7 +6615,8 @@ def _kalshi_main_line(markets: list[dict], kind: str, code_to_outcome: dict[str,
     best = None
     for m in markets:
         p, strike = _kalshi_price(m), m.get("floor_strike")
-        if p is None or strike is None or not 0.02 < p < 0.98:
+        no = _kalshi_no_price(m)
+        if p is None or no is None or strike is None or not 0.02 < p < 0.98:
             continue
         rank = (abs(p - 0.5), -float(m.get("volume_fp") or 0))
         if best is not None and rank >= best[0]:
@@ -6610,9 +6627,9 @@ def _kalshi_main_line(markets: list[dict], kind: str, code_to_outcome: dict[str,
             if team is None:
                 continue
             other = next(o for o in code_to_outcome.values() if o != team)
-            best = (rank, {"outcomes": [team, other], "line": -float(strike), "prices": [p, 1 - p]})
+            best = (rank, {"outcomes": [team, other], "line": -float(strike), "prices": [p, no]})
         else:
-            best = (rank, {"line": float(strike), "prices": [p, 1 - p]})
+            best = (rank, {"line": float(strike), "prices": [p, no]})
     return best[1] if best else None
 
 
@@ -6806,7 +6823,7 @@ def build_flow_embed(game: dict, st: dict, kind: str, rlms: list[tuple[str, dict
         rows = []
         for label, data, view in platforms:
             p = data["prices"][i]
-            odds = f"{1 / p:.2f}x" if p > 0 else "—"
+            odds = "—" if p <= 0 else f"{kalshi_payout(p):.2f}x" if label == "Kalshi" else f"{1 / p:.2f}x"
             rows.append(f"**{label}** {p * 100:.1f}¢ ({odds})\n"
                         f"{_flow_move(p - view['last_post'][i])} since last · {_flow_move(p - view['open'][i])} today")
         if not game.get("kalshi"):

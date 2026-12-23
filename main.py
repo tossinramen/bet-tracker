@@ -9,6 +9,7 @@ import math
 import os
 import random
 import re
+import time
 import uuid
 from zoneinfo import ZoneInfo
 import aiohttp
@@ -258,7 +259,7 @@ NBA_FLOW_CHANNEL_ID = 1584884015612043317
 NBA_FLOW_FILE = os.path.join(DATA_DIR, "nba_flow.json")
 NBA_FLOW_FIRST_HOUR = 9
 NBA_FLOW_MOVE_ALERT = 0.03
-NBA_FLOW_CHECK_MINUTES = 2
+NBA_FLOW_CHECK_MINUTES = 1
 NBA_FLOW_FINAL_MINUTES = 60
 NBA_FLOW_FINAL_EVERY_MINUTES = 20
 NBA_FLOW_HISTORY_DIR = os.path.join(DATA_DIR, "flow_history")
@@ -266,6 +267,13 @@ NBA_FLOW_RLM_SHARE = 0.65
 NBA_FLOW_RLM_MOVE = 0.05
 NBA_FLOW_RLM_MIN_BUYS = 2000
 NBA_FLOW_BIG_BET = 1000
+BET_SIGNAL_CHANNEL_ID = 1585281249038045327
+BET_SIGNAL_MINUTES = 20
+BET_SIGNAL_MOVE = 0.03
+BET_SIGNAL_UNITS = {"nba": 1.0, "nhl": 1.0}
+BET_SIGNAL_FILE = os.path.join(DATA_DIR, "bet_signals.json")
+BET_SIGNAL_GRADE_HOURS = 4
+NBA_SIMS_URL = os.getenv("NBA_SIMS_URL", "https://lolmodel.vercel.app/nba_sims.json")
 GAMMA_EVENTS_API = "https://gamma-api.polymarket.com/events"
 POLYMARKET_TRADES_API = "https://data-api.polymarket.com/v2/trades"
 
@@ -6602,7 +6610,7 @@ def _vol_change(delta: float) -> str:
 
 
 KALSHI_API = "https://api.elections.kalshi.com/trade-api/v2"
-KALSHI_CODE_ALIASES = {"mon": "mtl", "lak": "la", "cal": "cgy", "las": "vgk"}
+KALSHI_CODE_ALIASES = {"mon": "mtl", "lak": "la", "cal": "cgy", "las": "vgk", "utah": "uta"}
 
 
 def _kalshi_events(series: str) -> list[dict]:
@@ -7111,6 +7119,11 @@ async def run_flow(force: bool = False) -> int:
         for g in upcoming + future
     ])
 
+    try:
+        await check_bet_signals(loop, upcoming + future, state, now)
+    except Exception as exc:
+        log.error("Bet signals failed: %s", exc)
+
     hour_key = now.strftime("%Y-%m-%dT%H")
     in_window = now.hour >= NBA_FLOW_FIRST_HOUR
     hourly = force or (in_window and state.get("last_hourly") != hour_key)
@@ -7184,12 +7197,274 @@ async def run_flow(force: bool = False) -> int:
     return posted
 
 
+def _signal_open(points: list[tuple[int, float]]) -> float | None:
+    """Opening line as in the backtest: the average of the first 10 trades, once 15 exist."""
+    if len(points) < 15:
+        return None
+    first = sorted(points)[:10]
+    return sum(p for _, p in first) / len(first)
+
+
+def _poly_points(condition: str, outcomes: list[str], since_ts: int, max_pages: int) -> list[tuple[int, float]]:
+    rows = fetch_market_trades(condition, since_ts, max_pages=max_pages)
+    return [(int(r["timestamp"]), float(r["price"]) if r["outcome"] == outcomes[0] else 1 - float(r["price"]))
+            for r in rows if r.get("outcome") in outcomes]
+
+
+def _kalshi_points(tickers: list[str], since_ts: int, max_pages: int) -> list[tuple[int, float]]:
+    points = []
+    for i, ticker in enumerate(tickers):
+        for r in fetch_kalshi_trades(ticker, since_ts, max_pages=max_pages):
+            yes = float(r.get("yes_price_dollars") or 0)
+            if 0 < yes < 1:
+                points.append((_kalshi_ts(r), yes if i == 0 else 1 - yes))
+    return points
+
+
+def _latest(points: list[tuple[int, float]]) -> float | None:
+    return max(points)[1] if points else None
+
+
+_nba_sims_cache: dict = {"ts": 0, "data": None}
+
+
+def fetch_nba_sims() -> dict | None:
+    """Today's NBA model file from the lolmodel site (same seal as the Top 20), cached for 30 minutes."""
+    import base64
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+    now = time.time()
+    if _nba_sims_cache["data"] is not None and now - _nba_sims_cache["ts"] < 1800:
+        return _nba_sims_cache["data"]
+    resp = requests.get(NBA_SIMS_URL, params={"t": int(now)}, timeout=20)
+    resp.raise_for_status()
+    obj = resp.json()
+    if obj.get("sealed"):
+        key = PBKDF2HMAC(algorithm=hashes.SHA256(), length=32, salt=base64.b64decode(obj["salt"]),
+                         iterations=obj["iter"]).derive(NBA_TOP20_PASSWORD.encode())
+        obj = json.loads(AESGCM(key).decrypt(base64.b64decode(obj["iv"]), base64.b64decode(obj["data"]), None))
+    _nba_sims_cache.update(ts=now, data=obj)
+    return obj
+
+
+def _model_spread_pick(sims: dict | None, g: dict, day: str) -> dict | None:
+    if not sims:
+        return None
+    codes = {g["abbrevs"][o] for o in g["outcomes"]}
+    for m in sims.get("games", []):
+        if m.get("date") == day and {m.get("away"), m.get("home")} == codes:
+            pick = (m.get("pick") or {}).get("spread") or {}
+            if pick.get("team") and pick.get("line") is not None:
+                return {"team": pick["team"], "line": float(pick["line"])}
+    return None
+
+
+def _load_bet_signals() -> list[dict]:
+    try:
+        with open(BET_SIGNAL_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return []
+
+
+def _save_bet_signals(rows: list[dict]) -> None:
+    tmp = BET_SIGNAL_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(rows, f, indent=1)
+    os.replace(tmp, BET_SIGNAL_FILE)
+
+
+def _cents(p: float) -> str:
+    return f"{p * 100:.0f}¢"
+
+
+def build_bet_signal_embed(g: dict, sig: dict) -> discord.Embed:
+    sport = FLOW_SPORTS[g["sport"]]
+    team = sig["team"]
+    other = next(o for o in g["outcomes"] if o != team)
+    bet = f"{team} ML"
+    start = g["start"].astimezone(NBA_TZ)
+    e = discord.Embed(title=f"✅ BET: {bet} · {sig['units']:g}u",
+                      description=f"**{g['abbrevs'][team]} vs {g['abbrevs'][other]}** · {sport['start_word']} "
+                                  f"{start.hour % 12 or 12}:{start:%M} {start:%p} ET (<t:{int(g['start'].timestamp())}:R>)",
+                      colour=0x2E9E5B)
+    why = [f"Polymarket: {team} {_cents(sig['poly_open'])} → {_cents(sig['poly_now'])} "
+           f"(**{(sig['poly_now'] - sig['poly_open']) * 100:+.0f}¢** since open)"]
+    if sig.get("kalshi_open") is not None:
+        why.append(f"Kalshi: {team} {_cents(sig['kalshi_open'])} → {_cents(sig['kalshi_now'])} "
+                   f"(**{(sig['kalshi_now'] - sig['kalshi_open']) * 100:+.0f}¢** since open)")
+    e.add_field(name="Why", value="\n".join(why), inline=False)
+    where = [f"Polymarket ML **{_cents(sig['poly_now'])}** ({1 / sig['poly_now']:.2f}x)"]
+    if sig.get("kalshi_price"):
+        where.append(f"Kalshi ML **{_cents(sig['kalshi_price'])}** ({kalshi_payout(sig['kalshi_price']):.2f}x after fee)")
+    e.add_field(name="Best prices now", value="\n".join(where), inline=False)
+    if sig.get("model_note"):
+        e.add_field(name="Your NBA model", value=sig["model_note"], inline=False)
+    e.add_field(name="Backtest (Oct–Dec)", value=sig["record_note"], inline=False)
+    e.set_footer(text="1u = your standard bet (1–2% of bankroll). Bet before the game starts; graded automatically after.")
+    return e
+
+
+async def check_bet_signals(loop, games: list[dict], state: dict, now: datetime.datetime) -> None:
+    """Measure each game's line move the way the backtest did and, about BET_SIGNAL_MINUTES
+    before the start, post the bet for any game that qualifies. NBA: Polymarket moved
+    BET_SIGNAL_MOVE or more. NHL: Polymarket and Kalshi both moved it the same way.
+    Every bet is the moneyline."""
+    now_ts = int(now.timestamp())
+    for g in games:
+        st = state["games"].get(g["slug"])
+        if st is None:
+            continue
+        try:
+            if st.get("sig_open_poly") is None:
+                pts = await loop.run_in_executor(None, _poly_points, g["condition"], g["outcomes"], 0, 200)
+                st["sig_open_poly"] = _signal_open(pts)
+            k = g.get("kalshi")
+            if k and (st.get("sig_open_kalshi") is None or st.get("sig_kalshi_tickers") != k["tickers"]):
+                pts = await loop.run_in_executor(None, _kalshi_points, k["tickers"], 0, 200)
+                st["sig_open_kalshi"] = _signal_open(pts)
+                st["sig_kalshi_tickers"] = k["tickers"]
+        except Exception as exc:
+            log.warning("Bet signals: opening line failed for %s: %s", g["slug"], exc)
+
+    due = [g for g in games if g["start"] > now and (g["start"] - now).total_seconds() <= BET_SIGNAL_MINUTES * 60
+           and g["slug"] in state["games"] and not state["games"][g["slug"]].get("signal_checked")]
+    if not due:
+        return
+    today = now.date().isoformat()
+    sims = None
+    if any(g["sport"] == "nba" for g in due):
+        try:
+            sims = await loop.run_in_executor(None, fetch_nba_sims)
+        except Exception as exc:
+            log.warning("Bet signals: NBA model file failed: %s", exc)
+    channel = None
+    log_rows = _load_bet_signals()
+    for g in due:
+        st = state["games"][g["slug"]]
+        st["signal_checked"] = True
+        p_open = st.get("sig_open_poly")
+        if p_open is None:
+            continue
+        try:
+            p_now = _latest(await loop.run_in_executor(None, _poly_points, g["condition"], g["outcomes"], now_ts - 6 * 3600, 2))
+            k = g.get("kalshi")
+            k_open = st.get("sig_open_kalshi") if k else None
+            k_now = None
+            if k and k_open is not None:
+                k_now = _latest(await loop.run_in_executor(None, _kalshi_points, k["tickers"], now_ts - 6 * 3600, 2))
+        except Exception as exc:
+            log.warning("Bet signals: current price failed for %s: %s", g["slug"], exc)
+            continue
+        if p_now is None:
+            continue
+        mp = p_now - p_open
+        mk = (k_now - k_open) if (k_now is not None and k_open is not None) else None
+        side = None
+        if g["sport"] == "nba" and abs(mp) >= BET_SIGNAL_MOVE - 1e-9:
+            side = 0 if mp > 0 else 1
+        elif (g["sport"] == "nhl" and mk is not None and abs(mp) >= BET_SIGNAL_MOVE - 1e-9
+              and abs(mk) >= BET_SIGNAL_MOVE - 1e-9 and (mp > 0) == (mk > 0)):
+            side = 0 if mp > 0 else 1
+        if side is None:
+            continue
+        team = g["outcomes"][side]
+        flip = (lambda p: p) if side == 0 else (lambda p: 1 - p)
+        sig = {"team": team, "units": BET_SIGNAL_UNITS[g["sport"]],
+               "poly_open": flip(p_open), "poly_now": flip(p_now)}
+        if mk is not None:
+            sig.update(kalshi_open=flip(k_open), kalshi_now=flip(k_now))
+        if g.get("kalshi"):
+            sig["kalshi_price"] = g["kalshi"]["prices"][side]
+        if g["sport"] == "nba":
+            sig["record_note"] = "NBA 3¢+ Polymarket line move: 214-128 (63%), +7.7% per bet, profitable every month"
+            pick = _model_spread_pick(sims, g, today)
+            if pick:
+                pick_abbr = pick["team"]
+                picked_team = next((o for o in g["outcomes"] if g["abbrevs"][o] == pick_abbr), None)
+                label = f"{pick_abbr} {pick['line']:+g}"
+                if picked_team == team:
+                    sig["model_note"] = f"Agrees: your spread pick is **{label}**."
+                elif pick["line"] > 0:
+                    sig["model_note"] = (f"⛔ Your spread pick is **{label}** (underdog), but the line moved against it. "
+                                         f"Skip that dog on the moneyline (14-69 in the backtest when this happened).")
+                else:
+                    sig["model_note"] = f"Disagrees: your spread pick is **{label}**."
+        else:
+            sig["record_note"] = "NHL, Polymarket and Kalshi both moved 3¢+: 54-28 (66%), +18% per bet, profitable every month"
+        try:
+            channel = channel or bot.get_channel(BET_SIGNAL_CHANNEL_ID) or await bot.fetch_channel(BET_SIGNAL_CHANNEL_ID)
+            msg = await channel.send(embed=build_bet_signal_embed(g, sig))
+        except discord.HTTPException as exc:
+            log.error("Bet signals: couldn't post %s: %s", g["slug"], exc)
+            continue
+        log_rows.append({"slug": g["slug"], "sport": g["sport"], "team": team, "units": sig["units"],
+                         "price": sig["poly_now"], "start": g["start"].isoformat(), "posted": now_ts,
+                         "message_id": msg.id, "status": "pending"})
+        _save_bet_signals(log_rows)
+
+
+def _grade_signal(row: dict) -> tuple[str, float | None] | None:
+    """("won" | "lost", units) once Polymarket has settled the moneyline, else None."""
+    resp = requests.get(GAMMA_EVENTS_API, params={"slug": row["slug"]}, timeout=20)
+    resp.raise_for_status()
+    events = resp.json()
+    if not events:
+        return None
+    for m in events[0].get("markets", []):
+        outcomes = json.loads(m.get("outcomes") or "[]")
+        prices = [float(x) for x in json.loads(m.get("outcomePrices") or "[]")]
+        if m.get("sportsMarketType") != "moneyline" or row["team"] not in outcomes or sorted(prices) != [0.0, 1.0]:
+            continue
+        if prices[outcomes.index(row["team"])] != 1.0:
+            return "lost", -row["units"]
+        return "won", row["units"] * (1 / row["price"] - 1)
+    return None
+
+
+async def grade_bet_signals() -> None:
+    rows = _load_bet_signals()
+    now_ts = time.time()
+    pending = [r for r in rows if r["status"] == "pending"
+               and _parse_gamma_time(r["start"]).timestamp() + BET_SIGNAL_GRADE_HOURS * 3600 <= now_ts]
+    if not pending:
+        return
+    loop = asyncio.get_running_loop()
+    channel = bot.get_channel(BET_SIGNAL_CHANNEL_ID) or await bot.fetch_channel(BET_SIGNAL_CHANNEL_ID)
+    for r in pending:
+        try:
+            result = await loop.run_in_executor(None, _grade_signal, r)
+        except Exception as exc:
+            log.warning("Bet signals: grading %s failed: %s", r["slug"], exc)
+            continue
+        if result is None:
+            continue
+        r["status"], r["profit"] = result
+        _save_bet_signals(rows)
+        done = [x for x in rows if x["status"] in ("won", "lost")]
+        w = sum(x["status"] == "won" for x in done)
+        total = sum(x["profit"] for x in done)
+        text = (f"{'✅' if r['status'] == 'won' else '❌'} **{r['team']} ML** {r['status']} · {r['profit']:+.2f}u\n"
+                f"Signals record: **{w}-{len(done) - w}** · {total:+.2f}u")
+        try:
+            msg = channel.get_partial_message(r["message_id"])
+            await msg.add_reaction("✅" if r["status"] == "won" else "❌")
+            await msg.reply(text, mention_author=False)
+        except discord.HTTPException as exc:
+            log.warning("Bet signals: couldn't post the result for %s: %s", r["slug"], exc)
+
+
 @tasks.loop(minutes=NBA_FLOW_CHECK_MINUTES)
 async def nba_flow_loop() -> None:
     try:
         await run_flow()
     except Exception as exc:
         log.error("Market flow check failed: %s", exc)
+    try:
+        await grade_bet_signals()
+    except Exception as exc:
+        log.error("Bet signal grading failed: %s", exc)
 
 
 @bot.tree.command(name="nbaflow", description="ADMIN ONLY: Post the NBA and NHL market flow for today's games now")

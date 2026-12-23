@@ -265,6 +265,7 @@ NBA_FLOW_HISTORY_DIR = os.path.join(DATA_DIR, "flow_history")
 NBA_FLOW_RLM_SHARE = 0.65
 NBA_FLOW_RLM_MOVE = 0.05
 NBA_FLOW_RLM_MIN_BUYS = 2000
+NBA_FLOW_BIG_BET = 1000
 GAMMA_EVENTS_API = "https://gamma-api.polymarket.com/events"
 POLYMARKET_TRADES_API = "https://data-api.polymarket.com/v2/trades"
 
@@ -6513,9 +6514,38 @@ def _trade_key(r: dict) -> str:
     return f"{r.get('transaction_hash')}|{r.get('outcome')}|{r.get('side')}|{r.get('size')}|{r.get('price')}|{r.get('timestamp')}"
 
 
+def _short_name(name: str) -> str:
+    name = (name or "?").split("-")[0]
+    return name if len(name) <= 18 else f"{name[:6]}…{name[-4:]}"
+
+
+def _big_bettors_text(game: dict, label: str, view: dict) -> str:
+    rows = []
+    for i, name in enumerate(game["outcomes"]):
+        abbr = game["abbrevs"].get(name, name)
+        if label == "Polymarket":
+            big = sorted((v for v in view.get("wallets", [{}, {}])[i].values() if v[1] >= NBA_FLOW_BIG_BET),
+                         key=lambda v: -v[1])
+            if not big:
+                rows.append(f"{abbr}: none yet")
+                continue
+            more = f" (+{len(big) - 3} more)" if len(big) > 3 else ""
+            rows.append(f"{abbr} ({len(big)}): " + " · ".join(f"{n} **{_usd_short(v)}**" for n, v in big[:3]) + more)
+        else:
+            big = view.get("big", [[], []])[i]
+            if not big:
+                rows.append(f"{abbr}: none yet")
+                continue
+            count = view.get("big_n", [0, 0])[i]
+            rows.append(f"{abbr} ({count}): " + " · ".join(f"**{_usd_short(v)}**" for v in big[:3]))
+    note = "top bettors by total buys" if label == "Polymarket" else "biggest single bets (Kalshi is anonymous)"
+    return f"__{label}__ · {note}\n" + "\n".join(rows)
+
+
 def _add_buys(st: dict, rows: list[dict], outcomes: list[str]) -> None:
-    """Add new BUY trades to the game's running buy totals (USD per side). Trades at the
-    last counted second are de-duplicated, since a re-fetch returns them again."""
+    """Add new BUY trades to the game's running totals: USD and bets per side, and each
+    wallet's total per side. Trades at the last counted second are de-duplicated,
+    since a re-fetch returns them again."""
     edge = set(st.get("buys_edge", []))
     last_ts = st.get("buys_ts", 0)
     newest = last_ts
@@ -6524,7 +6554,13 @@ def _add_buys(st: dict, rows: list[dict], outcomes: list[str]) -> None:
         if ts < last_ts or (ts == last_ts and _trade_key(r) in edge):
             continue
         if str(r.get("side", "")).upper() == "BUY" and r.get("outcome") in outcomes:
-            st["buys"][outcomes.index(r["outcome"])] += float(r["size"]) * float(r["price"])
+            i = outcomes.index(r["outcome"])
+            usd = float(r["size"]) * float(r["price"])
+            st["buys"][i] += usd
+            st["buys_n"][i] += 1
+            wallet = r.get("proxy_wallet") or "?"
+            entry = st["wallets"][i].setdefault(wallet, [_short_name(r.get("name") or r.get("pseudonym") or wallet), 0.0])
+            entry[1] += usd
         newest = max(newest, ts)
     if newest != last_ts:
         edge = set()
@@ -6559,10 +6595,10 @@ NBA_FLOW_VOLUME_LABELS = (("moneyline", "Moneyline"), ("spreads", "Spread"), ("t
 
 def _vol_change(delta: float) -> str:
     if delta >= 0.5:
-        return f"🔺 +{_usd_short(delta)}"
+        return f"+{_usd_short(delta)}"
     if delta <= -0.5:
-        return f"🔻 -{_usd_short(-delta)}"
-    return "➖ $0"
+        return f"-{_usd_short(-delta)}"
+    return "+$0"
 
 
 KALSHI_API = "https://api.elections.kalshi.com/trade-api/v2"
@@ -6708,8 +6744,9 @@ def _kalshi_ts(trade: dict) -> int:
 
 
 def _add_kalshi_buys(view: dict, ticker_index: int, rows: list[dict]) -> None:
-    """Add a team market's new trades to the running buys. Buying YES backs that team,
-    buying NO backs the other; trades already counted are skipped by id."""
+    """Add a team market's new trades to the running totals. Buying YES backs that team,
+    buying NO backs the other; trades already counted are skipped by id. Single bets of
+    NBA_FLOW_BIG_BET or more are kept (Kalshi trades are anonymous)."""
     key = str(ticker_index)
     last_ts = view["buys_ts"].get(key, 0)
     edge = set(view["buys_edge"].get(key, []))
@@ -6719,10 +6756,17 @@ def _add_kalshi_buys(view: dict, ticker_index: int, rows: list[dict]) -> None:
         if ts < last_ts or (ts == last_ts and r["trade_id"] in edge):
             continue
         count = float(r.get("count_fp") or 0)
+        side, usd = None, 0.0
         if r.get("taker_side") == "yes":
-            view["buys"][ticker_index] += count * float(r.get("yes_price_dollars") or 0)
+            side, usd = ticker_index, count * float(r.get("yes_price_dollars") or 0)
         elif r.get("taker_side") == "no":
-            view["buys"][1 - ticker_index] += count * float(r.get("no_price_dollars") or 0)
+            side, usd = 1 - ticker_index, count * float(r.get("no_price_dollars") or 0)
+        if side is not None:
+            view["buys"][side] += usd
+            view["buys_n"][side] += 1
+            if usd >= NBA_FLOW_BIG_BET:
+                view["big_n"][side] += 1
+                view["big"][side] = sorted(view["big"][side] + [round(usd, 2)], reverse=True)[:5]
         newest = max(newest, ts)
     if newest != last_ts:
         edge = set()
@@ -6732,16 +6776,19 @@ def _add_kalshi_buys(view: dict, ticker_index: int, rows: list[dict]) -> None:
 
 
 def _kalshi_opening(rows_by_index: list[list[dict]], since_ts: int, fallback: list[float]) -> list[float]:
-    first = None
-    for i, rows in enumerate(rows_by_index):
-        for r in rows:
-            ts = _kalshi_ts(r)
-            if ts >= since_ts and (first is None or ts < first[0]):
-                first = (ts, i, float(r.get("yes_price_dollars") or 0))
-    if first is None:
+    """Each team's price at its own market's first trade since since_ts. A team whose
+    market hasn't traded yet is taken as the other team's complement."""
+    firsts: list[float | None] = []
+    for rows in rows_by_index:
+        first = min((r for r in rows if _kalshi_ts(r) >= since_ts), key=_kalshi_ts, default=None)
+        firsts.append(float(first["yes_price_dollars"]) if first else None)
+    if firsts[0] is None and firsts[1] is None:
         return list(fallback)
-    _, i, p = first
-    return [p, 1 - p] if i == 0 else [1 - p, p]
+    if firsts[0] is None:
+        return [1 - firsts[1], firsts[1]]
+    if firsts[1] is None:
+        return [firsts[0], 1 - firsts[0]]
+    return firsts
 
 
 def detect_rlm(prices: list[float], view: dict) -> dict | None:
@@ -6788,21 +6835,29 @@ def _lines_text(game: dict, data: dict, view: dict) -> str:
 
 
 def _money_text(game: dict, view: dict) -> str:
-    buys = view["buys"]
+    buys, bets = view["buys"], view.get("buys_n", [0, 0])
     total = sum(buys)
     if total < 0.5:
         return "No buys yet."
     filled = round(buys[0] / total * 20)
     before = view.get("buys_at_last_post") or buys
     a, b = (game["abbrevs"].get(o, o) for o in game["outcomes"])
-    return (f"{a} **{buys[0] / total:.0%}** · {b} **{buys[1] / total:.0%}** · {_usd_short(total)} in buys\n"
-            f"`{'█' * filled}{'░' * (20 - filled)}`\n"
+    text = (f"{a} **{_usd_short(buys[0])}** ({buys[0] / total:.0%}) · {b} **{_usd_short(buys[1])}** ({buys[1] / total:.0%})\n"
+            f"`{'█' * filled}{'░' * (20 - filled)}` {_usd_short(total)} in buys\n"
+            f"Bets: {a} {bets[0]:,} · {b} {bets[1]:,} · {sum(bets):,} total\n"
             f"Since last update: {a} {_vol_change(buys[0] - before[0])} · {b} {_vol_change(buys[1] - before[1])}")
+    leader = 0 if buys[0] >= buys[1] else 1
+    prev = view.get("money_leader")
+    if prev is not None and prev != leader:
+        codes = (a, b)
+        text += f"\n🟢⬆️ **{codes[leader]}** took the money lead · 🔴⬇️ {codes[1 - leader]}"
+    return text
 
 
 def build_flow_embed(game: dict, st: dict, kind: str, rlms: list[tuple[str, dict, dict]] | None = None) -> discord.Embed:
     """One game's card with Polymarket and Kalshi side by side. Volume is each site's own
-    figure; Money is the USD spent buying each side, counted from the trades."""
+    figure; Money is the USD spent buying each side and the number of those buys.
+    Green/red arrows appear only when a side takes over the favourite spot or the money lead."""
     sport = FLOW_SPORTS[game["sport"]]
     start_ts = int(game["start"].timestamp())
     description = f"{sport['start_word']} <t:{start_ts}:t> (<t:{start_ts}:R>)"
@@ -6810,7 +6865,7 @@ def build_flow_embed(game: dict, st: dict, kind: str, rlms: list[tuple[str, dict
         i, o = rlm["side"], 1 - rlm["side"]
         prices = game["prices"] if label == "Polymarket" else game["kalshi"]["prices"]
         description = (f"🚨 **{label}: {rlm['share']:.0%} of the money is on {game['outcomes'][i]}**, but the line moved "
-                       f"toward **{game['outcomes'][o]}**: {view['open'][o] * 100:.0f}¢ → {prices[o] * 100:.0f}¢ today.\n"
+                       f"toward **{game['outcomes'][o]}**: {view['open'][o] * 100:.0f}¢ at open → {prices[o] * 100:.0f}¢ now.\n"
                        + description)
     e = discord.Embed(
         title=game["title"],
@@ -6824,13 +6879,20 @@ def build_flow_embed(game: dict, st: dict, kind: str, rlms: list[tuple[str, dict
         for label, data, view in platforms:
             p = data["prices"][i]
             odds = "—" if p <= 0 else f"{kalshi_payout(p):.2f}x" if label == "Kalshi" else f"{1 / p:.2f}x"
-            rows.append(f"**{label}** {p * 100:.1f}¢ ({odds})\n"
-                        f"{_flow_move(p - view['last_post'][i])} since last · {_flow_move(p - view['open'][i])} today")
+            fav = 0 if data["prices"][0] >= data["prices"][1] else 1
+            prev_fav = view.get("fav")
+            flip = ""
+            if prev_fav is not None and prev_fav != fav:
+                flip = " 🟢⬆️ now favored" if i == fav else " 🔴⬇️ lost favorite"
+            day_open = (view.get("day_open") or {}).get("prices", view["open"])
+            rows.append(f"**{label}** {p * 100:.1f}¢ ({odds}){flip}\n"
+                        f"{_flow_move(p - view['last_post'][i])} last · {_flow_move(p - day_open[i])} today\n"
+                        f"{_flow_move(p - view['open'][i])} since open ({view['open'][i] * 100:.0f}¢)")
         if not game.get("kalshi"):
             rows.append("**Kalshi** not listed")
-        e.add_field(name=name, value="\n".join(rows), inline=True)
+        e.add_field(name=name, value="\n".join(rows)[:1024], inline=True)
     e.add_field(name="Main lines",
-                value="\n".join(f"__{label}__\n{_lines_text(game, data, view)}" for label, data, view in platforms),
+                value="\n".join(f"__{label}__\n{_lines_text(game, data, view)}" for label, data, view in platforms)[:1024],
                 inline=False)
     vol_rows = []
     for label, data, view in platforms:
@@ -6838,9 +6900,12 @@ def build_flow_embed(game: dict, st: dict, kind: str, rlms: list[tuple[str, dict
         vol_rows.append(f"__{label}__ " + " · ".join(
             f"{name} **{_usd_short(data['volumes'][key])}** ({_vol_change(data['volumes'][key] - last_vol.get(key, data['volumes'][key]))})"
             for key, name in NBA_FLOW_VOLUME_LABELS))
-    e.add_field(name="Total volume", value="\n".join(vol_rows), inline=False)
+    e.add_field(name="Total volume", value="\n".join(vol_rows)[:1024], inline=False)
     e.add_field(name="Money",
                 value="\n".join(f"__{label}__\n{_money_text(game, view)}" for label, _, view in platforms)[:1024],
+                inline=False)
+    e.add_field(name=f"Big bettors (${NBA_FLOW_BIG_BET:,.0f}+)",
+                value="\n".join(_big_bettors_text(game, label, view) for label, _, view in platforms)[:1024],
                 inline=False)
     return e
 
@@ -6860,21 +6925,24 @@ def _record_flow(day: str, entries: list[dict]) -> None:
 
 
 def _flow_series(day: str, slug: str) -> tuple[list[tuple[int, float]], list[tuple[int, float]]]:
-    """(timestamp, first-team price) on Polymarket and on Kalshi from that day's checks."""
+    """(timestamp, first-team price) on Polymarket and on Kalshi from that day's and the
+    previous day's checks, so the chart covers the time since the market opened."""
     poly, kalshi = [], []
-    try:
-        with open(_flow_history_path(day), "r", encoding="utf-8") as f:
-            for line in f:
-                if f'"{slug}"' not in line:
-                    continue
-                entry = json.loads(line)
-                if entry.get("slug") != slug or "posted" in entry or not entry.get("prices"):
-                    continue
-                poly.append((int(entry["ts"]), float(entry["prices"][0])))
-                if (entry.get("kalshi") or {}).get("prices"):
-                    kalshi.append((int(entry["ts"]), float(entry["kalshi"]["prices"][0])))
-    except OSError:
-        pass
+    previous = (datetime.date.fromisoformat(day) - datetime.timedelta(days=1)).isoformat()
+    for d in (previous, day):
+        try:
+            with open(_flow_history_path(d), "r", encoding="utf-8") as f:
+                for line in f:
+                    if f'"{slug}"' not in line:
+                        continue
+                    entry = json.loads(line)
+                    if entry.get("slug") != slug or "posted" in entry or not entry.get("prices"):
+                        continue
+                    poly.append((int(entry["ts"]), float(entry["prices"][0])))
+                    if (entry.get("kalshi") or {}).get("prices"):
+                        kalshi.append((int(entry["ts"]), float(entry["kalshi"]["prices"][0])))
+        except OSError:
+            pass
     return sorted(poly), sorted(kalshi)
 
 
@@ -6935,35 +7003,43 @@ async def _send_flow_cards(header: str, cards: list[tuple[discord.Embed, io.Byte
     await channel.send(content=header if first else None, embeds=batch, files=files)
 
 
-async def _update_poly_state(loop, g: dict, st: dict | None, midnight: int) -> dict:
-    if st is None or "buys" not in st:
+async def _update_poly_state(loop, g: dict, st: dict | None, today: str) -> dict:
+    """Bring a game's Polymarket totals up to date. The first time (or after an upgrade
+    that added new totals) the whole trade history is read, which also gives the
+    opening line."""
+    if st is None or "buys_n" not in st:
         rows = await loop.run_in_executor(None, fetch_market_trades, g["condition"], 0)
-        opening = _opening_prices(rows, g["outcomes"], midnight, g["prices"])
-        st = {**(st or {}), "open": (st or {}).get("open", opening), "last_post": (st or {}).get("last_post", list(opening)),
-              "last_post_ts": (st or {}).get("last_post_ts", midnight), "buys": [0.0, 0.0], "buys_ts": 0, "buys_edge": []}
+        opening = _opening_prices(rows, g["outcomes"], 0, g["prices"])
+        st = {"open": opening, "last_post": list(g["prices"]), "last_post_ts": 0, "buys": [0.0, 0.0], "buys_n": [0, 0],
+              "wallets": [{}, {}], "buys_ts": 0, "buys_edge": []}
     else:
         rows = await loop.run_in_executor(None, fetch_market_trades, g["condition"], st["buys_ts"])
     _add_buys(st, rows, g["outcomes"])
+    st["start"] = g["start"].isoformat()
+    if (st.get("day_open") or {}).get("date") != today:
+        st["day_open"] = {"date": today, "prices": list(g["prices"])}
     st.setdefault("last_volumes", dict(g["volumes"]))
     st.setdefault("buys_at_last_post", list(st["buys"]))
     return st
 
 
-async def _update_kalshi_state(loop, g: dict, st: dict, midnight: int) -> None:
+async def _update_kalshi_state(loop, g: dict, st: dict, today: str) -> None:
     k = g.get("kalshi")
     if not k:
         return
     view = st.get("k")
-    if view is None or view.get("tickers") != k["tickers"]:
+    if view is None or view.get("tickers") != k["tickers"] or "buys_n" not in view:
         rows = [await loop.run_in_executor(None, fetch_kalshi_trades, t, 0) for t in k["tickers"]]
-        opening = _kalshi_opening(rows, midnight, k["prices"])
-        view = st["k"] = {"tickers": k["tickers"], "open": opening, "last_post": list(opening), "buys": [0.0, 0.0],
-                          "buys_ts": {}, "buys_edge": {}}
+        opening = _kalshi_opening(rows, 0, k["prices"])
+        view = st["k"] = {"tickers": k["tickers"], "open": opening, "last_post": list(k["prices"]), "buys": [0.0, 0.0],
+                          "buys_n": [0, 0], "big": [[], []], "big_n": [0, 0], "buys_ts": {}, "buys_edge": {}}
     else:
         rows = [await loop.run_in_executor(None, fetch_kalshi_trades, t, view["buys_ts"].get(str(i), 0))
                 for i, t in enumerate(k["tickers"])]
     for i, r in enumerate(rows):
         _add_kalshi_buys(view, i, r)
+    if (view.get("day_open") or {}).get("date") != today:
+        view["day_open"] = {"date": today, "prices": list(k["prices"])}
     view.setdefault("last_volumes", dict(k["volumes"]))
     view.setdefault("buys_at_last_post", list(view["buys"]))
 
@@ -6974,52 +7050,65 @@ def _lines_snapshot(data: dict) -> dict:
 
 
 async def run_flow(force: bool = False) -> int:
-    """Market flow for every NBA and NHL game today until it starts, from Polymarket and
-    Kalshi: an hourly post from NBA_FLOW_FIRST_HOUR, a post every NBA_FLOW_FINAL_EVERY_MINUTES
-    in a game's last NBA_FLOW_FINAL_MINUTES, an alert when either site's line moves
-    NBA_FLOW_MOVE_ALERT since the last post, and a reverse-line-move alert on either site.
-    Every check is recorded. force posts every upcoming game now. Returns cards posted."""
+    """Market flow for every NBA and NHL game, from Polymarket and Kalshi. Games are
+    tracked from when their market opens: tomorrow's games are checked hourly and only
+    recorded, today's every few minutes. Today's games get an hourly post from
+    NBA_FLOW_FIRST_HOUR, a post every NBA_FLOW_FINAL_EVERY_MINUTES in their last
+    NBA_FLOW_FINAL_MINUTES, an alert when either site's line moves NBA_FLOW_MOVE_ALERT
+    since the last post, and a reverse-line-move alert on either site. force posts every
+    upcoming game today now. Returns cards posted."""
     loop = asyncio.get_running_loop()
     now = datetime.datetime.now(NBA_TZ)
     now_ts = int(now.timestamp())
-    day = now.date().isoformat()
-    midnight = int(datetime.datetime.combine(now.date(), datetime.time(), NBA_TZ).timestamp())
+    today = now.date().isoformat()
     state = _load_nba_flow()
-    if state.get("day") != day:
-        state = {"day": day, "games": {}, "last_hourly": None}
+    state.pop("day", None)
+    state.setdefault("games", {})
+    for slug in [s for s, v in state["games"].items()
+                 if v.get("start") and _parse_gamma_time(v["start"]).timestamp() < now_ts - 12 * 3600]:
+        del state["games"][slug]
+
+    days = [now.date()]
+    if now_ts - state.get("future_checked", 0) >= 3600:
+        days.append(now.date() + datetime.timedelta(days=1))
+        state["future_checked"] = now_ts
 
     upcoming: list[dict] = []
+    future: list[dict] = []
     for sport in FLOW_SPORTS:
-        try:
-            games = await loop.run_in_executor(None, fetch_moneylines, sport, now.date())
-        except Exception as exc:
-            log.warning("Market flow: couldn't load %s games from Polymarket: %s", sport.upper(), exc)
-            continue
-        try:
-            kalshi_games = await loop.run_in_executor(None, fetch_kalshi_games, sport, now.date())
-        except Exception as exc:
-            log.warning("Market flow: couldn't load %s games from Kalshi: %s", sport.upper(), exc)
-            kalshi_games = []
-        for g in games:
-            if g["start"] > now:
-                attach_kalshi(g, kalshi_games)
-                upcoming.append(g)
+        for d in days:
+            try:
+                games = await loop.run_in_executor(None, fetch_moneylines, sport, d)
+            except Exception as exc:
+                log.warning("Market flow: couldn't load %s games for %s from Polymarket: %s", sport.upper(), d, exc)
+                continue
+            try:
+                kalshi_games = await loop.run_in_executor(None, fetch_kalshi_games, sport, d)
+            except Exception as exc:
+                log.warning("Market flow: couldn't load %s games for %s from Kalshi: %s", sport.upper(), d, exc)
+                kalshi_games = []
+            for g in games:
+                if g["start"] > now:
+                    attach_kalshi(g, kalshi_games)
+                    (upcoming if d == now.date() else future).append(g)
 
-    for g in upcoming:
-        st = state["games"][g["slug"]] = await _update_poly_state(loop, g, state["games"].get(g["slug"]), midnight)
+    for g in upcoming + future:
+        st = state["games"][g["slug"]] = await _update_poly_state(loop, g, state["games"].get(g["slug"]), today)
         try:
-            await _update_kalshi_state(loop, g, st, midnight)
+            await _update_kalshi_state(loop, g, st, today)
         except Exception as exc:
             log.warning("Market flow: Kalshi trades failed for %s: %s", g["slug"], exc)
             g["kalshi"] = None
 
-    _record_flow(day, [
+    _record_flow(today, [
         {"ts": now_ts, "sport": g["sport"], "slug": g["slug"], "title": g["title"], "start": g["start"].isoformat(),
-         "outcomes": g["outcomes"], "prices": g["prices"], "volumes": g["volumes"], "buys": state["games"][g["slug"]]["buys"],
+         "outcomes": g["outcomes"], "prices": g["prices"], "volumes": g["volumes"],
+         "buys": state["games"][g["slug"]]["buys"], "bets": state["games"][g["slug"]]["buys_n"],
          "spread": g.get("spread"), "total": g.get("total"),
-         "kalshi": ({"prices": g["kalshi"]["prices"], "volumes": g["kalshi"]["volumes"], "buys": state["games"][g["slug"]]["k"]["buys"],
+         "kalshi": ({"prices": g["kalshi"]["prices"], "volumes": g["kalshi"]["volumes"],
+                     "buys": state["games"][g["slug"]]["k"]["buys"], "bets": state["games"][g["slug"]]["k"]["buys_n"],
                      "spread": g["kalshi"]["spread"], "total": g["kalshi"]["total"]} if g.get("kalshi") else None)}
-        for g in upcoming
+        for g in upcoming + future
     ])
 
     hour_key = now.strftime("%Y-%m-%dT%H")
@@ -7071,7 +7160,7 @@ async def run_flow(force: bool = False) -> int:
                 last_before_start = kind == "final" and (g["start"] - now).total_seconds() <= NBA_FLOW_FINAL_EVERY_MINUTES * 60
                 chart = None
                 if kind == "rlm" or last_before_start:
-                    chart = await loop.run_in_executor(None, render_flow_chart, g, _flow_series(day, g["slug"]))
+                    chart = await loop.run_in_executor(None, render_flow_chart, g, _flow_series(today, g["slug"]))
                 cards.append((embed, chart))
                 records.append({"ts": now_ts, "sport": sport, "slug": g["slug"], "posted": kind, "prices": g["prices"],
                                 "kalshi_prices": g["kalshi"]["prices"] if g.get("kalshi") else None,
@@ -7079,12 +7168,14 @@ async def run_flow(force: bool = False) -> int:
                 st["last_post_ts"] = now_ts
                 for label, data, view in _platforms(g, st):
                     view.update(last_post=list(data["prices"]), last_volumes=dict(data["volumes"]),
-                                buys_at_last_post=list(view["buys"]), last_lines=_lines_snapshot(data))
+                                buys_at_last_post=list(view["buys"]), last_lines=_lines_snapshot(data),
+                                fav=0 if data["prices"][0] >= data["prices"][1] else 1,
+                                money_leader=0 if view["buys"][0] >= view["buys"][1] else 1)
                 for label, rlm, view in rlms or []:
                     view["rlm"] = rlm
             cards[-1][0].set_footer(text="Polymarket + Kalshi · volume matches each site · Money = USD spent buying each side")
             await _send_flow_cards(header, cards)
-            _record_flow(day, records)
+            _record_flow(today, records)
             posted += len(games)
 
     if hourly and not force:

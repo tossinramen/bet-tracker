@@ -271,6 +271,7 @@ BET_SIGNAL_CHANNEL_ID = 1585281249038045327
 BET_SIGNAL_MINUTES = 20
 BET_SIGNAL_MOVE = 0.03
 BET_SIGNAL_UNITS = {"nba": 1.0, "nhl": 1.0}
+BET_SIGNAL_MONEY_SHARE = 0.60
 BET_SIGNAL_FILE = os.path.join(DATA_DIR, "bet_signals.json")
 BET_SIGNAL_GRADE_HOURS = 4
 NBA_SIMS_URL = os.getenv("NBA_SIMS_URL", "https://lolmodel.vercel.app/nba_sims.json")
@@ -6857,7 +6858,7 @@ def _money_text(game: dict, view: dict) -> str:
     prev = view.get("money_leader")
     if prev is not None and prev != leader:
         codes = (a, b)
-        text += f"\n🟢⬆️ **{codes[leader]}** took the money lead · 🔴⬇️ {codes[1 - leader]}"
+        text += f"\n⬆️ **{codes[leader]}** took the money lead · ⬇️ {codes[1 - leader]}"
     return text
 
 
@@ -6890,7 +6891,7 @@ def build_flow_embed(game: dict, st: dict, kind: str, rlms: list[tuple[str, dict
             prev_fav = view.get("fav")
             flip = ""
             if prev_fav is not None and prev_fav != fav:
-                flip = " 🟢⬆️ now favored" if i == fav else " 🔴⬇️ lost favorite"
+                flip = " ⬆️ now favored" if i == fav else " ⬇️ lost favorite"
             day_open = (view.get("day_open") or {}).get("prices", view["open"])
             rows.append(f"**{label}** {p * 100:.1f}¢ ({odds}){flip}\n"
                         f"{_flow_move(p - view['last_post'][i])} last · {_flow_move(p - day_open[i])} today\n"
@@ -7298,6 +7299,10 @@ def build_bet_signal_embed(g: dict, sig: dict) -> discord.Embed:
     if sig.get("kalshi_price"):
         where.append(f"Kalshi ML **{_cents(sig['kalshi_price'])}** ({kalshi_payout(sig['kalshi_price']):.2f}x after fee)")
     e.add_field(name="Best prices now", value="\n".join(where), inline=False)
+    if sig.get("money_share") is not None:
+        size = (f"**{sig['money_share']:.0%}** of Polymarket buys are on {g['abbrevs'][team]}, so the money is "
+                + ("split or against the line → **2u**" if sig["double"] else "already with the line → **1u**"))
+        e.add_field(name="Size", value=f"{size}\n{sig['size_note']}", inline=False)
     if sig.get("model_note"):
         e.add_field(name="Your NBA model", value=sig["model_note"], inline=False)
     e.add_field(name="Backtest (Oct–Dec)", value=sig["record_note"], inline=False)
@@ -7374,14 +7379,19 @@ async def check_bet_signals(loop, games: list[dict], state: dict, now: datetime.
             continue
         team = g["outcomes"][side]
         flip = (lambda p: p) if side == 0 else (lambda p: 1 - p)
-        sig = {"team": team, "units": BET_SIGNAL_UNITS[g["sport"]],
-               "poly_open": flip(p_open), "poly_now": flip(p_now)}
+        buys = st.get("buys") or [0.0, 0.0]
+        share = buys[side] / sum(buys) if sum(buys) else None
+        double = share is not None and share < BET_SIGNAL_MONEY_SHARE
+        sig = {"team": team, "units": BET_SIGNAL_UNITS[g["sport"]] * (2 if double else 1),
+               "poly_open": flip(p_open), "poly_now": flip(p_now), "money_share": share, "double": double}
         if mk is not None:
             sig.update(kalshi_open=flip(k_open), kalshi_now=flip(k_now))
         if g.get("kalshi"):
             sig["kalshi_price"] = g["kalshi"]["prices"][side]
         if g["sport"] == "nba":
             sig["record_note"] = "NBA 3¢+ Polymarket line move: 214-128 (63%), +7.7% per bet, profitable every month"
+            sig["size_note"] = ("Money split or against the line: 81-71, +25.6u (+17% per bet)" if double
+                                else "Money already with the line: 133-57, +0.7u (about break-even)")
             pick = _model_spread_pick(sims, g, today)
             if pick:
                 pick_abbr = pick["team"]
@@ -7396,6 +7406,8 @@ async def check_bet_signals(loop, games: list[dict], state: dict, now: datetime.
                     sig["model_note"] = f"Disagrees: your spread pick is **{label}**."
         else:
             sig["record_note"] = "NHL, Polymarket and Kalshi both moved 3¢+: 54-28 (66%), +18% per bet, profitable every month"
+            sig["size_note"] = ("Money split or against the line: 22-9, +12.2u (+39% per bet)" if double
+                                else "Money already with the line: 32-19, +2.5u (+5% per bet)")
         try:
             channel = channel or bot.get_channel(BET_SIGNAL_CHANNEL_ID) or await bot.fetch_channel(BET_SIGNAL_CHANNEL_ID)
             msg = await channel.send(embed=build_bet_signal_embed(g, sig))

@@ -274,7 +274,6 @@ BET_SIGNAL_UNITS = {"nba": 1.0, "nhl": 1.0}
 BET_SIGNAL_MONEY_SHARE = 0.60
 BET_SIGNAL_FILE = os.path.join(DATA_DIR, "bet_signals.json")
 BET_SIGNAL_GRADE_HOURS = 4
-NBA_SIMS_URL = os.getenv("NBA_SIMS_URL", "https://lolmodel.vercel.app/nba_sims.json")
 GAMMA_EVENTS_API = "https://gamma-api.polymarket.com/events"
 POLYMARKET_TRADES_API = "https://data-api.polymarket.com/v2/trades"
 
@@ -7225,41 +7224,6 @@ def _latest(points: list[tuple[int, float]]) -> float | None:
     return max(points)[1] if points else None
 
 
-_nba_sims_cache: dict = {"ts": 0, "data": None}
-
-
-def fetch_nba_sims() -> dict | None:
-    """Today's NBA model file from the lolmodel site (same seal as the Top 20), cached for 30 minutes."""
-    import base64
-    from cryptography.hazmat.primitives import hashes
-    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-    from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
-    now = time.time()
-    if _nba_sims_cache["data"] is not None and now - _nba_sims_cache["ts"] < 1800:
-        return _nba_sims_cache["data"]
-    resp = requests.get(NBA_SIMS_URL, params={"t": int(now)}, timeout=20)
-    resp.raise_for_status()
-    obj = resp.json()
-    if obj.get("sealed"):
-        key = PBKDF2HMAC(algorithm=hashes.SHA256(), length=32, salt=base64.b64decode(obj["salt"]),
-                         iterations=obj["iter"]).derive(NBA_TOP20_PASSWORD.encode())
-        obj = json.loads(AESGCM(key).decrypt(base64.b64decode(obj["iv"]), base64.b64decode(obj["data"]), None))
-    _nba_sims_cache.update(ts=now, data=obj)
-    return obj
-
-
-def _model_spread_pick(sims: dict | None, g: dict, day: str) -> dict | None:
-    if not sims:
-        return None
-    codes = {g["abbrevs"][o] for o in g["outcomes"]}
-    for m in sims.get("games", []):
-        if m.get("date") == day and {m.get("away"), m.get("home")} == codes:
-            pick = (m.get("pick") or {}).get("spread") or {}
-            if pick.get("team") and pick.get("line") is not None:
-                return {"team": pick["team"], "line": float(pick["line"])}
-    return None
-
-
 def _load_bet_signals() -> list[dict]:
     try:
         with open(BET_SIGNAL_FILE, "r", encoding="utf-8") as f:
@@ -7303,8 +7267,6 @@ def build_bet_signal_embed(g: dict, sig: dict) -> discord.Embed:
         size = (f"**{sig['money_share']:.0%}** of Polymarket buys are on {g['abbrevs'][team]}, so the money is "
                 + ("split or against the line → **2u**" if sig["double"] else "already with the line → **1u**"))
         e.add_field(name="Size", value=f"{size}\n{sig['size_note']}", inline=False)
-    if sig.get("model_note"):
-        e.add_field(name="Your NBA model", value=sig["model_note"], inline=False)
     e.add_field(name="Backtest (Oct–Dec)", value=sig["record_note"], inline=False)
     e.set_footer(text="1u = your standard bet (1–2% of bankroll). Bet before the game starts; graded automatically after.")
     return e
@@ -7340,13 +7302,6 @@ async def check_bet_signals(loop, games: list[dict], state: dict, now: datetime.
            and g["slug"] in state["games"] and not state["games"][g["slug"]].get("signal_checked")]
     if not due:
         return
-    today = now.date().isoformat()
-    sims = None
-    if any(g["sport"] == "nba" for g in due):
-        try:
-            sims = await loop.run_in_executor(None, fetch_nba_sims)
-        except Exception as exc:
-            log.warning("Bet signals: NBA model file failed: %s", exc)
     channel = None
     log_rows = _load_bet_signals()
     for g in due:
@@ -7392,18 +7347,6 @@ async def check_bet_signals(loop, games: list[dict], state: dict, now: datetime.
             sig["record_note"] = "NBA 3¢+ Polymarket line move: 214-128 (63%), +7.7% per bet, profitable every month"
             sig["size_note"] = ("Money split or against the line: 81-71, +25.6u (+17% per bet)" if double
                                 else "Money already with the line: 133-57, +0.7u (about break-even)")
-            pick = _model_spread_pick(sims, g, today)
-            if pick:
-                pick_abbr = pick["team"]
-                picked_team = next((o for o in g["outcomes"] if g["abbrevs"][o] == pick_abbr), None)
-                label = f"{pick_abbr} {pick['line']:+g}"
-                if picked_team == team:
-                    sig["model_note"] = f"Agrees: your spread pick is **{label}**."
-                elif pick["line"] > 0:
-                    sig["model_note"] = (f"⛔ Your spread pick is **{label}** (underdog), but the line moved against it. "
-                                         f"Skip that dog on the moneyline (14-69 in the backtest when this happened).")
-                else:
-                    sig["model_note"] = f"Disagrees: your spread pick is **{label}**."
         else:
             sig["record_note"] = "NHL, Polymarket and Kalshi both moved 3¢+: 54-28 (66%), +18% per bet, profitable every month"
             sig["size_note"] = ("Money split or against the line: 22-9, +12.2u (+39% per bet)" if double

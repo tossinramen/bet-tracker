@@ -37,14 +37,16 @@ def get(url, **params):
     return r.json()
 
 
-def schedule():
+def schedule(sport="nba"):
     """Discover all listed games in one paginated pass, including days beyond tomorrow."""
     games = {}
     for offset in range(0, 2000, 100):
-        page = get(GAMMA, tag_slug="nba", closed="false", limit=100, offset=offset)
+        page = get(GAMMA, tag_slug=sport, closed="false", limit=100, offset=offset)
         for e in page:
             slug = e.get("slug", "")
-            if not re.fullmatch(r"nba-[a-z]+-[a-z]+-\d{4}-\d\d-\d\d", slug):
+            if not re.fullmatch(
+                re.escape(sport) + r"-[a-z]+-[a-z]+-\d{4}-\d\d-\d\d", slug
+            ):
                 continue
             m = next(
                 (

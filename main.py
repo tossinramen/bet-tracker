@@ -33,6 +33,7 @@ from matplotlib.ticker import FuncFormatter, MaxNLocator
 
 from translator.translator_bot import setup_translator
 from nba_signals import NBAAlerts
+from nhl_signals import NHLAlerts
 
 load_dotenv()
 
@@ -269,10 +270,6 @@ NBA_FLOW_RLM_MOVE = 0.05
 NBA_FLOW_RLM_MIN_BUYS = 2000
 NBA_FLOW_BIG_BET = 1000
 BET_SIGNAL_CHANNEL_ID = 1585281249038045327
-BET_SIGNAL_MINUTES = 20
-BET_SIGNAL_MOVE = 0.03
-BET_SIGNAL_UNITS = {"nba": 1.0, "nhl": 1.0}
-BET_SIGNAL_MONEY_SHARE = 0.60
 BET_SIGNAL_FILE = os.path.join(DATA_DIR, "bet_signals.json")
 BET_SIGNAL_GRADE_HOURS = 4
 GAMMA_EVENTS_API = "https://gamma-api.polymarket.com/events"
@@ -2343,6 +2340,7 @@ class MyBot(commands.Bot):
         if not nba_injury_update_loop.is_running(): nba_injury_update_loop.start()
         if not nba_flow_loop.is_running(): nba_flow_loop.start()
         if not nba_alert_loop.is_running(): nba_alert_loop.start()
+        if not nhl_alert_loop.is_running(): nhl_alert_loop.start()
         if not nba_top20_loop.is_running(): nba_top20_loop.start()
 
         seed_wallets = list(TRACKED_WALLETS) + GODMODE_WALLETS + [HADES_WALLET, PEDRO_WALLET]
@@ -7121,7 +7119,7 @@ async def run_flow(force: bool = False) -> int:
     ])
 
     try:
-        await check_bet_signals(loop, upcoming + future, state, now)
+        await refresh_flow_openings(loop, upcoming + future, state)
     except Exception as exc:
         log.error("Bet signals failed: %s", exc)
 
@@ -7222,10 +7220,6 @@ def _kalshi_points(tickers: list[str], since_ts: int, max_pages: int) -> list[tu
     return points
 
 
-def _latest(points: list[tuple[int, float]]) -> float | None:
-    return max(points)[1] if points else None
-
-
 def _load_bet_signals() -> list[dict]:
     try:
         with open(BET_SIGNAL_FILE, "r", encoding="utf-8") as f:
@@ -7241,42 +7235,8 @@ def _save_bet_signals(rows: list[dict]) -> None:
     os.replace(tmp, BET_SIGNAL_FILE)
 
 
-def _signal_cents(p: float) -> str:
-    return f"{p * 100:.0f}¢"
-
-
-def build_bet_signal_embed(g: dict, sig: dict) -> discord.Embed:
-    sport = FLOW_SPORTS[g["sport"]]
-    team = sig["team"]
-    other = next(o for o in g["outcomes"] if o != team)
-    bet = f"{team} ML"
-    start = g["start"].astimezone(NBA_TZ)
-    e = discord.Embed(title=f"✅ BET: {bet} · {sig['units']:g}u",
-                      description=f"**{g['abbrevs'][team]} vs {g['abbrevs'][other]}** · {sport['start_word']} "
-                                  f"{start.hour % 12 or 12}:{start:%M} {start:%p} ET (<t:{int(g['start'].timestamp())}:R>)",
-                      colour=0x2E9E5B)
-    why = [f"Polymarket: {team} {_signal_cents(sig['poly_open'])} → {_signal_cents(sig['poly_now'])} "
-           f"(**{(sig['poly_now'] - sig['poly_open']) * 100:+.0f}¢** since open)"]
-    if sig.get("kalshi_open") is not None:
-        why.append(f"Kalshi: {team} {_signal_cents(sig['kalshi_open'])} → {_signal_cents(sig['kalshi_now'])} "
-                   f"(**{(sig['kalshi_now'] - sig['kalshi_open']) * 100:+.0f}¢** since open)")
-    e.add_field(name="Why", value="\n".join(why), inline=False)
-    where = [f"Polymarket ML **{_signal_cents(sig['poly_now'])}** ({1 / sig['poly_now']:.2f}x)"]
-    if sig.get("kalshi_price"):
-        where.append(f"Kalshi ML **{_signal_cents(sig['kalshi_price'])}** ({kalshi_payout(sig['kalshi_price']):.2f}x after fee)")
-    e.add_field(name="Best prices now", value="\n".join(where), inline=False)
-    if sig.get("money_share") is not None:
-        size = (f"**{sig['money_share']:.0%}** of Polymarket buys are on {g['abbrevs'][team]}, so the money is "
-                + ("split or against the line → **2u**" if sig["double"] else "already with the line → **1u**"))
-        e.add_field(name="Size", value=f"{size}\n{sig['size_note']}", inline=False)
-    e.add_field(name="Backtest (Oct–Dec)", value=sig["record_note"], inline=False)
-    e.set_footer(text="1u = your standard bet (1–2% of bankroll). Bet before the game starts; graded automatically after.")
-    return e
-
-
-async def check_bet_signals(loop, games: list[dict], state: dict, now: datetime.datetime) -> None:
-    """Maintain flow openings for both leagues. Only NHL uses the original signal loop."""
-    now_ts = int(now.timestamp())
+async def refresh_flow_openings(loop, games: list[dict], state: dict) -> None:
+    """Maintain chart openings independently of the NBA and NHL alert engines."""
     for g in games:
         st = state["games"].get(g["slug"])
         if st is None:
@@ -7296,63 +7256,6 @@ async def check_bet_signals(loop, games: list[dict], state: dict, now: datetime.
             st["open"] = [st["sig_open_poly"], 1 - st["sig_open_poly"]]
         if st.get("k") and st.get("sig_open_kalshi") is not None:
             st["k"]["open"] = [st["sig_open_kalshi"], 1 - st["sig_open_kalshi"]]
-
-    due = [g for g in games if g["sport"] == "nhl" and g["start"] > now and (g["start"] - now).total_seconds() <= BET_SIGNAL_MINUTES * 60
-           and g["slug"] in state["games"] and not state["games"][g["slug"]].get("signal_checked")]
-    if not due:
-        return
-    channel = None
-    log_rows = _load_bet_signals()
-    for g in due:
-        st = state["games"][g["slug"]]
-        st["signal_checked"] = True
-        p_open = st.get("sig_open_poly")
-        if p_open is None:
-            continue
-        try:
-            p_now = _latest(await loop.run_in_executor(None, _poly_points, g["condition"], g["outcomes"], now_ts - 6 * 3600, 2))
-            k = g.get("kalshi")
-            k_open = st.get("sig_open_kalshi") if k else None
-            k_now = None
-            if k and k_open is not None:
-                k_now = _latest(await loop.run_in_executor(None, _kalshi_points, k["tickers"], now_ts - 6 * 3600, 2))
-        except Exception as exc:
-            log.warning("Bet signals: current price failed for %s: %s", g["slug"], exc)
-            continue
-        if p_now is None:
-            continue
-        mp = p_now - p_open
-        mk = (k_now - k_open) if (k_now is not None and k_open is not None) else None
-        side = None
-        if (mk is not None and abs(mp) >= BET_SIGNAL_MOVE - 1e-9
-              and abs(mk) >= BET_SIGNAL_MOVE - 1e-9 and (mp > 0) == (mk > 0)):
-            side = 0 if mp > 0 else 1
-        if side is None:
-            continue
-        team = g["outcomes"][side]
-        flip = (lambda p: p) if side == 0 else (lambda p: 1 - p)
-        buys = st.get("buys") or [0.0, 0.0]
-        share = buys[side] / sum(buys) if sum(buys) else None
-        double = share is not None and share < BET_SIGNAL_MONEY_SHARE
-        sig = {"team": team, "units": BET_SIGNAL_UNITS[g["sport"]] * (2 if double else 1),
-               "poly_open": flip(p_open), "poly_now": flip(p_now), "money_share": share, "double": double}
-        if mk is not None:
-            sig.update(kalshi_open=flip(k_open), kalshi_now=flip(k_now))
-        if g.get("kalshi"):
-            sig["kalshi_price"] = g["kalshi"]["prices"][side]
-        sig["record_note"] = "NHL, Polymarket and Kalshi both moved 3¢+ at close: 54-28 (66%), +18% before costs"
-        sig["size_note"] = ("Money split or against the line: 22-9, +12.2u (+39% per bet)" if double
-                            else "Money already with the line: 32-19, +2.5u (+5% per bet)")
-        try:
-            channel = channel or bot.get_channel(BET_SIGNAL_CHANNEL_ID) or await bot.fetch_channel(BET_SIGNAL_CHANNEL_ID)
-            msg = await channel.send(embed=build_bet_signal_embed(g, sig))
-        except discord.HTTPException as exc:
-            log.error("Bet signals: couldn't post %s: %s", g["slug"], exc)
-            continue
-        log_rows.append({"slug": g["slug"], "sport": g["sport"], "team": team, "units": sig["units"],
-                         "price": sig["poly_now"], "start": g["start"].isoformat(), "posted": now_ts,
-                         "message_id": msg.id, "status": "pending"})
-        _save_bet_signals(log_rows)
 
 
 def _grade_signal(row: dict) -> tuple[str, float | None] | None:
@@ -7374,6 +7277,7 @@ def _grade_signal(row: dict) -> tuple[str, float | None] | None:
 
 
 async def grade_bet_signals() -> None:
+    """Finish pre-migration alerts only. New alerts have sport-specific ledgers."""
     rows = _load_bet_signals()
     now_ts = time.time()
     pending = [r for r in rows if r["status"] == "pending"
@@ -7392,17 +7296,29 @@ async def grade_bet_signals() -> None:
             continue
         r["status"], r["profit"] = result
         _save_bet_signals(rows)
-        done = [x for x in rows if x["status"] in ("won", "lost")]
+        done = [x for x in rows if x["status"] in ("won", "lost") and x.get("sport") == r.get("sport")]
         w = sum(x["status"] == "won" for x in done)
         total = sum(x["profit"] for x in done)
         text = (f"{'✅' if r['status'] == 'won' else '❌'} **{r['team']} ML** {r['status']} · {r['profit']:+.2f}u\n"
-                f"Signals record: **{w}-{len(done) - w}** · {total:+.2f}u")
+                f"Legacy {r.get('sport','unknown').upper()} gross record: **{w}-{len(done) - w}** · {total:+.2f}u")
         try:
             msg = channel.get_partial_message(r["message_id"])
             await msg.add_reaction("✅" if r["status"] == "won" else "❌")
             await msg.reply(text, mention_author=False)
         except discord.HTTPException as exc:
             log.warning("Bet signals: couldn't post the result for %s: %s", r["slug"], exc)
+
+
+nhl_alerts = NHLAlerts(DATA_DIR, BET_SIGNAL_CHANNEL_ID, _kalshi_events,
+                       KALSHI_CODE_ALIASES, _load_bet_signals)
+
+
+@tasks.loop(seconds=45)
+async def nhl_alert_loop() -> None:
+    try:
+        await nhl_alerts.tick(bot)
+    except Exception:
+        log.exception("NHL alert pass failed")
 
 
 nba_alerts = NBAAlerts(DATA_DIR, BET_SIGNAL_CHANNEL_ID, fetch_nba_top20_log,

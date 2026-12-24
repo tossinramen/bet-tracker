@@ -6847,11 +6847,10 @@ def _money_text(game: dict, view: dict) -> str:
     total = sum(buys)
     if total < 0.5:
         return "No buys yet."
-    filled = round(buys[0] / total * 20)
     before = view.get("buys_at_last_post") or buys
     a, b = (game["abbrevs"].get(o, o) for o in game["outcomes"])
-    text = (f"{a} **{_usd_short(buys[0])}** ({buys[0] / total:.0%}) · {b} **{_usd_short(buys[1])}** ({buys[1] / total:.0%})\n"
-            f"`{'█' * filled}{'░' * (20 - filled)}` {_usd_short(total)} in buys\n"
+    text = (f"{a} **{_usd_short(buys[0])}** ({buys[0] / total:.0%}) · {b} **{_usd_short(buys[1])}** ({buys[1] / total:.0%})"
+            f" · {_usd_short(total)} total\n"
             f"Bets: {a} {bets[0]:,} · {b} {bets[1]:,} · {sum(bets):,} total\n"
             f"Since last update: {a} {_vol_change(buys[0] - before[0])} · {b} {_vol_change(buys[1] - before[1])}")
     leader = 0 if buys[0] >= buys[1] else 1
@@ -7327,6 +7326,10 @@ async def check_bet_signals(loop, games: list[dict], state: dict, now: datetime.
                 st["sig_kalshi_tickers"] = k["tickers"]
         except Exception as exc:
             log.warning("Bet signals: opening line failed for %s: %s", g["slug"], exc)
+        if st.get("sig_open_poly") is not None:
+            st["open"] = [st["sig_open_poly"], 1 - st["sig_open_poly"]]
+        if st.get("k") and st.get("sig_open_kalshi") is not None:
+            st["k"]["open"] = [st["sig_open_kalshi"], 1 - st["sig_open_kalshi"]]
 
     due = [g for g in games if g["start"] > now and (g["start"] - now).total_seconds() <= BET_SIGNAL_MINUTES * 60
            and g["slug"] in state["games"] and not state["games"][g["slug"]].get("signal_checked")]

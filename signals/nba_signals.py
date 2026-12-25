@@ -11,7 +11,7 @@ from pathlib import Path
 import discord
 
 from .markets import BOOK, KALSHI, cost, get, schedule, settle, trade_history
-from .moneyline import buy_share_pick
+from .moneyline import buy_share_pick, send_pick
 
 log = logging.getLogger(__name__)
 
@@ -230,9 +230,7 @@ class NBAAlerts:
         }
         self.save()
         try:
-            msg = await channel.send(
-                embed=message, allowed_mentions=discord.AllowedMentions.none()
-            )
+            msg = await send_pick(channel, message, r["units"])
         except discord.HTTPException as exc:
             if exc.status < 500:
                 del self.sent[key]

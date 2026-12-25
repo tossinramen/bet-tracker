@@ -4,6 +4,8 @@ import asyncio
 import json
 import logging
 import math
+import os
+import re
 import time
 from pathlib import Path
 
@@ -14,6 +16,23 @@ from .markets import BOOK, cost, get, settle
 log = logging.getLogger(__name__)
 GRACE = 180
 MIN_ODDS = 1.20
+
+
+async def send_pick(channel, message, units):
+    """Allow only the configured user's mention, and only on a new staked pick."""
+    user_id = os.getenv("BET_SIGNAL_MENTION_USER_ID", "").strip()
+    if units > 0 and re.fullmatch(r"[1-9][0-9]{16,19}", user_id):
+        user = discord.Object(id=int(user_id))
+        return await channel.send(
+            content=f"<@{user.id}>",
+            embed=message,
+            allowed_mentions=discord.AllowedMentions(
+                users=[user], roles=False, everyone=False, replied_user=False
+            ),
+        )
+    return await channel.send(
+        embed=message, allowed_mentions=discord.AllowedMentions.none()
+    )
 
 
 def snapshot(points, cutoff):
@@ -183,9 +202,7 @@ class MoneylineAlerts:
             self.sent[slug] = row
             self.save()
             try:
-                msg = await channel.send(
-                    embed=message, allowed_mentions=discord.AllowedMentions.none()
-                )
+                msg = await send_pick(channel, message, row["units"])
             except discord.HTTPException as exc:
                 if exc.status < 500:
                     del self.sent[slug]

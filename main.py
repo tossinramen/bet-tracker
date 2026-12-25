@@ -33,6 +33,7 @@ from matplotlib.ticker import FuncFormatter, MaxNLocator
 
 from translator.translator_bot import setup_translator
 from signals.nba_signals import NBAAlerts
+from signals.ncaab_signals import NCAABAlerts
 from signals.nfl_signals import NFLAlerts
 from signals.nhl_signals import NHLAlerts
 
@@ -272,6 +273,7 @@ NBA_FLOW_RLM_MIN_BUYS = 2000
 NBA_FLOW_BIG_BET = 1000
 BET_SIGNAL_CHANNEL_ID = 1585281249038045327
 NFL_PAPER_CHANNEL_ID = int(os.getenv("NFL_PAPER_CHANNEL_ID") or 0)
+NCAAB_PAPER_CHANNEL_ID = int(os.getenv("NCAAB_PAPER_CHANNEL_ID") or 0)
 BET_SIGNAL_FILE = os.path.join(DATA_DIR, "bet_signals.json")
 BET_SIGNAL_GRADE_HOURS = 4
 GAMMA_EVENTS_API = "https://gamma-api.polymarket.com/events"
@@ -2344,6 +2346,7 @@ class MyBot(commands.Bot):
         if not nba_alert_loop.is_running(): nba_alert_loop.start()
         if not nhl_alert_loop.is_running(): nhl_alert_loop.start()
         if NFL_PAPER_CHANNEL_ID and not nfl_alert_loop.is_running(): nfl_alert_loop.start()
+        if NCAAB_PAPER_CHANNEL_ID and not ncaab_alert_loop.is_running(): ncaab_alert_loop.start()
         if not nba_top20_loop.is_running(): nba_top20_loop.start()
 
         seed_wallets = list(TRACKED_WALLETS) + GODMODE_WALLETS + [HADES_WALLET, PEDRO_WALLET]
@@ -7333,6 +7336,17 @@ async def nfl_alert_loop() -> None:
         await nfl_alerts.tick(bot)
     except Exception:
         log.exception("NFL paper alert pass failed")
+
+
+ncaab_alerts = NCAABAlerts(DATA_DIR, NCAAB_PAPER_CHANNEL_ID, _kalshi_events, _load_bet_signals)
+
+
+@tasks.loop(seconds=45)
+async def ncaab_alert_loop() -> None:
+    try:
+        await ncaab_alerts.tick(bot)
+    except Exception:
+        log.exception("NCAAB paper alert pass failed")
 
 
 nba_alerts = NBAAlerts(DATA_DIR, BET_SIGNAL_CHANNEL_ID, fetch_nba_top20_log,

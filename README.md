@@ -57,7 +57,7 @@ On startup the bot syncs all slash commands to Discord automatically. To keep it
 
 ```
 main.py              the bot
-signals/             NBA, NHL and NFL alerts, public market data and grading
+signals/             NBA, NHL, NFL and men's NCAAB alerts, market data and grading
 translator/          optional add-on module
 assets/              images (avatars, README screenshots)
 data/                live data the bot writes (bets, settings), created automatically
@@ -67,16 +67,21 @@ requirements.txt
 
 `data/`, `.env`, backups and keys are excluded from git.
 
-### NFL paper alerts
+### Paper alerts and pick notifications
 
 Set `NFL_PAPER_CHANNEL_ID` to a Discord channel ID in `.env` and restart the bot to opt in. Leave it unset or zero to keep NFL alerts off. NBA and NHL settings are independent. Deploy the entire `signals/` directory with `main.py`.
 
-The bot checks Polymarket moneylines an hour before kickoff. It posts at most one experimental alert per game, records the quoted ask in `data/nfl_alerts.json` and replies with the simulated result after settlement. It places no orders. [Read the NFL replay and limitations](scripts/nfl_research.md) before interpreting the results.
+Set `NCAAB_PAPER_CHANNEL_ID` to enable men's college basketball alerts. The bot checks once at 60 minutes before tip for moves of at least 3¢ in the same direction on Polymarket and Kalshi, with less than 60% of Polymarket buy dollars on the rising team. It retries the live ask for up to three minutes, caps the price at 1¢ above the signal, and tracks 2 simulated units per qualifying game in `data/ncaab_alerts.json`. There is no 20-minute fallback. See the [research and execution limits](scripts/college_mma.md).
+
+Set `BET_SIGNAL_MENTION_USER_ID` to one Discord user ID to ping that user on every new positive-unit strategy pick in the NBA, NHL, NFL and NCAAB alert channels. This includes NBA props. Passes and grading replies stay silent. Leave it unset to disable mentions.
+
+For NFL games the bot checks Polymarket moneylines an hour before kickoff. It posts at most one experimental alert per game, records the quoted ask in `data/nfl_alerts.json` and replies with the simulated result after settlement. It places no orders. [Read the NFL replay and limitations](scripts/nfl_research.md) before interpreting the results.
 
 Run the research and tests offline from the project root.
 
 ```bash
 python -m scripts.backtest_nfl
+python -m scripts.backtest_college_mma
 python -m unittest discover -s scripts -p "test_*_signals.py"
 ```
 

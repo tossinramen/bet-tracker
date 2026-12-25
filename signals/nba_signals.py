@@ -5,22 +5,18 @@ import datetime as dt
 import json
 import logging
 import math
-import re
 import time
 from pathlib import Path
 
 import discord
-import requests
 
-KALSHI = "https://api.elections.kalshi.com/trade-api/v2"
-GAMMA = "https://gamma-api.polymarket.com/events"
-TRADES = "https://data-api.polymarket.com/v2/trades"
-BOOK = "https://clob.polymarket.com/book"
+from .markets import BOOK, KALSHI, cost, get, schedule, settle, trade_history
+from .moneyline import buy_share_pick
+
 log = logging.getLogger(__name__)
 
 ML_RULE = "buy_share_4c_t20"
 ML_LEAD = 20 * 60
-MIN_ODDS = 1.20
 PROP_SERIES = {
     "reb": "KXNBAREB",
     "ast": "KXNBAAST",
@@ -29,78 +25,6 @@ PROP_SERIES = {
 }
 PROP_GAME_CAP = 1.0
 GRACE = 180
-
-
-def get(url, **params):
-    r = requests.get(url, params=params, timeout=12)
-    r.raise_for_status()
-    return r.json()
-
-
-def schedule(sport="nba"):
-    """Discover all listed games in one paginated pass, including days beyond tomorrow."""
-    games = {}
-    for offset in range(0, 2000, 100):
-        page = get(GAMMA, tag_slug=sport, closed="false", limit=100, offset=offset)
-        for e in page:
-            slug = e.get("slug", "")
-            if not re.fullmatch(
-                re.escape(sport) + r"-[a-z]+-[a-z]+-\d{4}-\d\d-\d\d", slug
-            ):
-                continue
-            m = next(
-                (
-                    x
-                    for x in e.get("markets", [])
-                    if x.get("sportsMarketType") == "moneyline"
-                ),
-                None,
-            )
-            if not m or not m.get("gameStartTime") or not m.get("acceptingOrders"):
-                continue
-            start = int(
-                dt.datetime.fromisoformat(
-                    m["gameStartTime"].replace("Z", "+00:00")
-                ).timestamp()
-            )
-            if start <= time.time():
-                continue
-            teams = json.loads(m["outcomes"])
-            tokens = json.loads(m["clobTokenIds"])
-            if len(teams) != 2 or len(tokens) != 2:
-                continue
-            games[slug] = dict(
-                slug=slug,
-                start=start,
-                condition=m["conditionId"],
-                teams=teams,
-                tokens=tokens,
-                fee=(
-                    float((m.get("feeSchedule") or {}).get("rate", 0.05))
-                    if m.get("feesEnabled", True)
-                    else 0
-                ),
-            )
-        if len(page) < 100:
-            break
-    return games
-
-
-def cost(p, rate):
-    return p + rate * p * (1 - p)
-
-
-def trade_history(game):
-    """Read once at T−20. Incomplete pages cannot establish opening or buy share."""
-    args = dict(condition=game["condition"], limit=1000)
-    for _ in range(300):
-        data = get(TRADES, **args)
-        yield from data["data"]
-        cursor = data["pagination"].get("next_cursor")
-        if not cursor:
-            return
-        args["cursor"] = cursor
-    raise ValueError("Incomplete trade history")
 
 
 def signal_from_trades(game, trades):
@@ -131,37 +55,8 @@ def signal_from_trades(game, trades):
 
 
 def buy_share_signal(game, opening, p, buys):
-    if not 0.02 < p < 0.98 or abs(p - opening) < 0.04 - 1e-9:
-        return None
-    idx = int(p < opening)
-    signal = round(1 - p if idx else p, 6)
-    op = 1 - opening if idx else opening
-    total = sum(buys)
-    if total <= 0 or not all(math.isfinite(v) and v >= 0 for v in buys):
-        return None
-    share = buys[idx] / total
-    if share < 0.40:
-        units = 2
-    elif share >= 0.80:
-        units = 1
-    else:
-        return None
-    limit = round(signal + 0.01, 6)
-    if cost(limit, game["fee"]) > 1 / MIN_ODDS:
-        return None
-    return dict(
-        rule=ML_RULE,
-        ts=game["start"] - ML_LEAD,
-        op=op,
-        signal=signal,
-        limit=limit,
-        share=share,
-        side_buys=buys[idx],
-        total_buys=total,
-        units=units,
-        team=game["teams"][idx],
-        kind="ML",
-        label=game["teams"][idx] + " ML",
+    return buy_share_pick(
+        game, opening, p, buys, rule=ML_RULE, lead=ML_LEAD, min_move=0.04
     )
 
 
@@ -292,28 +187,6 @@ def embed(game, r):
         text="NBA • Alert estimates use quoted prices. Actual fills may differ."
     )
     return e
-
-
-def settle(r):
-    if r["kind"] == "PROP":
-        m = get(KALSHI + "/markets/" + r["ticker"])["market"]
-        if m.get("status") not in ("finalized", "settled"):
-            return None
-        if m.get("result") in ("yes", "no"):
-            return float(m["result"] == "no")
-        if m.get("result") in ("void", "canceled", "cancelled"):
-            return "void"
-        if m.get("settlement_value_dollars") is not None:
-            return 1 - float(m["settlement_value_dollars"])
-        return None
-    for e in get(GAMMA, slug=r["slug"]):
-        for m in e.get("markets", []):
-            if m.get("conditionId") != r["condition"] or not m.get("closed"):
-                continue
-            prices = [float(p) for p in json.loads(m.get("outcomePrices") or "[]")]
-            if sorted(prices) == [0.0, 1.0] or prices == [0.5, 0.5]:
-                return prices[json.loads(m["outcomes"]).index(r["team"])]
-    return None
 
 
 class NBAAlerts:

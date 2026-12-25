@@ -3,7 +3,7 @@
 import tempfile
 import unittest
 from unittest.mock import patch, AsyncMock, Mock
-import nba_signals as n
+from signals import nba_signals as n
 
 START = 20100
 GAME = dict(
@@ -88,7 +88,7 @@ class Decisions(unittest.TestCase):
         self.assertIsNone(n.buy_share_signal(GAME, 0.5, 0.60, [0, 0]))
         self.assertIsNone(n.buy_share_signal(GAME, 0.5, 0.60, [float("nan"), 2]))
 
-    @patch("nba_signals.get")
+    @patch("signals.markets.get")
     def test_paginated(self, get):
         x = trades()
         get.side_effect = [
@@ -131,7 +131,7 @@ class Decisions(unittest.TestCase):
         }
         self.assertEqual(list(n.card_candidates(GAME, rec)), [(1, PICK)])
 
-    @patch("nba_signals.get")
+    @patch("signals.nba_signals.get")
     def test_price_cap_and_side(self, get):
         get.return_value = dict(market="c", asks=[dict(price=".59", size="10")])
         signal = n.buy_share_signal(GAME, 0.50, 0.42, [15, 85])
@@ -146,7 +146,7 @@ class Decisions(unittest.TestCase):
         get.return_value["market"] = "other"
         self.assertIsNone(n.moneyline(GAME, signal))
 
-    @patch("nba_signals.get")
+    @patch("signals.markets.get")
     def test_settlement(self, get):
         get.return_value = {"market": dict(status="finalized", result="no")}
         self.assertEqual(n.settle(dict(kind="PROP", ticker="p")), 1)
@@ -199,7 +199,7 @@ class Delivery(unittest.IsolatedAsyncioTestCase):
                     all("u" in c.kwargs["embed"].title for c in send.await_args_list)
                 )
 
-    @patch("nba_signals.trade_history")
+    @patch("signals.nba_signals.trade_history")
     async def test_ml_window_retry_and_legacy(self, history):
         with tempfile.TemporaryDirectory() as data:
             bot = Mock()

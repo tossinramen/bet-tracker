@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
-import nhl_signals as n
+from signals import moneyline, nhl_signals as n
 
 START = 1798326000
 CHANNEL = 1585281249038045327
@@ -42,7 +42,7 @@ def book(p=0.54):
 
 def offered(m=60):
     with patch.object(n, "kalshi_ask", return_value=(0.52, 34)), patch.object(
-        n, "get", return_value=book()
+        moneyline, "get", return_value=book()
     ):
         return n.quote(GAME, signal(m))
 
@@ -58,8 +58,8 @@ class Decisions(unittest.TestCase):
         self.assertIsNone(n.decide(GAME, 60, POLY, (0.5, 0.529, 1), [20, 80]))
         self.assertIsNone(n.decide(GAME, 20, (0.5, 0.5199, 1), KAL, [80, 20]))
         self.assertIsNone(n.decide(GAME, 20, POLY, None, [80, 20]))
-        self.assertIsNone(n.snapshot([(1, 0.5)] * 14, 1))
-        self.assertIsNone(n.snapshot([(1, 0.5)] * 15, 21602))
+        self.assertIsNone(moneyline.snapshot([(1, 0.5)] * 14, 1))
+        self.assertIsNone(moneyline.snapshot([(1, 0.5)] * 15, 21602))
 
     def test_team_two(self):
         r = n.decide(GAME, 20, (0.5, 0.48, 6), (0.44, 0.42, 7), [19, 81])
@@ -149,9 +149,9 @@ class Decisions(unittest.TestCase):
                 dict(book(), asset_id="tok1"),
                 dict(book(), asks=[]),
             ]:
-                with patch.object(n, "get", return_value=bad):
+                with patch.object(moneyline, "get", return_value=bad):
                     self.assertIsNone(n.quote(GAME, signal()))
-            with patch.object(n, "get", return_value=book(0.52)):
+            with patch.object(moneyline, "get", return_value=book(0.52)):
                 x = n.quote(GAME, dict(signal(), signal=0.533))
                 self.assertEqual(x["limit"], 0.54)
                 self.assertAlmostEqual(x["all_in"], n.cost(0.52, 0.05))
@@ -159,18 +159,19 @@ class Decisions(unittest.TestCase):
     def test_net_and_void(self):
         x = offered()
         self.assertAlmostEqual(
-            n.grade_result(x, 1)[1], 2 * (1 / (0.54 + 0.05 * 0.54 * 0.46) - 1)
+            moneyline.grade_result(x, 1)[1], 2 * (1 / (0.54 + 0.05 * 0.54 * 0.46) - 1)
         )
-        self.assertEqual(n.grade_result(x, 0), ("lost", -2))
-        self.assertEqual(n.grade_result(x, 0.5), ("void", 0))
+        self.assertEqual(moneyline.grade_result(x, 0), ("lost", -2))
+        self.assertEqual(moneyline.grade_result(x, 0.5), ("void", 0))
         self.assertIn(
             "1–1",
-            n.record(
+            moneyline.record(
                 [
                     dict(result="won", profit=1),
                     dict(result="lost", profit=-2),
                     dict(result="void", profit=0),
-                ]
+                ],
+                "NHL",
             ),
         )
 
@@ -190,10 +191,12 @@ class Delivery(unittest.IsolatedAsyncioTestCase):
             ch.send = AsyncMock(return_value=Mock(id=55))
             reply = ch.get_partial_message.return_value.reply = AsyncMock()
             r = offered()
-            with patch.object(n, "time") as clock, patch.object(
-                n, "read_signal", return_value=signal()
-            ) as read, patch.object(n, "quote", side_effect=[None, r]), patch.object(
-                n, "settle", return_value=1
+            with patch.object(moneyline, "time") as clock, patch.object(
+                n.NHLAlerts, "read_signal", return_value=signal()
+            ) as read, patch.object(
+                n.NHLAlerts, "quote", side_effect=[None, r]
+            ), patch.object(
+                moneyline, "settle", return_value=1
             ):
                 svc = engine()
                 for offset in [4000, 3800, 3600, 3555, 1200]:
@@ -210,7 +213,7 @@ class Delivery(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("NHL ML **1–0**", reply.await_args.args[0])
                 log = json.loads((Path(tmp) / "nhl_alerts.json").read_text())
                 self.assertAlmostEqual(
-                    log[GAME["slug"]]["profit"], n.grade_result(r, 1)[1]
+                    log[GAME["slug"]]["profit"], moneyline.grade_result(r, 1)[1]
                 )
                 self.assertFalse((Path(tmp) / "nba_alerts.json").exists())
 
@@ -222,9 +225,9 @@ class Delivery(unittest.IsolatedAsyncioTestCase):
             bot = Mock()
             bot.get_channel.return_value.send = AsyncMock(return_value=Mock(id=2))
             r = offered(20)
-            with patch.object(n, "time") as clock, patch.object(
-                n, "read_signal", side_effect=[None, signal(20)]
-            ) as read, patch.object(n, "quote", return_value=r):
+            with patch.object(moneyline, "time") as clock, patch.object(
+                n.NHLAlerts, "read_signal", side_effect=[None, signal(20)]
+            ) as read, patch.object(n.NHLAlerts, "quote", return_value=r):
                 for offset in [3600, 1800, 1200]:
                     clock.time.return_value = START - offset
                     await svc.tick(bot)

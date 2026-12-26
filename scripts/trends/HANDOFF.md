@@ -1,4 +1,14 @@
-﻿# Handoff for Claude or Codex
+# Handoff for Claude or Codex
+
+## Live trackers moved off ESPN, December 26 (Claude)
+
+ESPN blocks the server, so the three trend trackers never posted there. They now use `signals/exchange.py` (Polymarket first, Kalshi as price backup), `signals/nba_results.py` (scores and past spreads in `data/nba_results.json`) and `signals/injuries.py` (prop check). Sections below that describe ESPN quotes refer to the research and the old tracker.
+
+- All ten rules are live. Official team turnovers come from `https://lolmodel.vercel.app/nba_team_turnovers.json`, written by `nba/nbasim/team_turnovers.py` in lolmodel during its automatic update. Player turnovers do not add up to team totals.
+- Historical vote: 346–201, +114.59u. The rules were chosen on this same history, so it is not a forecast.
+- Rebuild the history file with `python -m scripts.trends.seed_nba_results`. It is needed at the start of each season.
+- The NBA Cup final is a listed game that does not count as regular season. Remove it from the server's file next December.
+- The user uploads files to the server personally.
 
 ## Market and bid research, December 26 (Claude)
 

@@ -1,12 +1,10 @@
-﻿"""NBA spread rules and T−20 quote handling. No network, orders or Discord posts."""
+"""NBA spread rules and T−20 quote handling. No network, orders or Discord posts."""
 
 import datetime as dt
 import json
 import math
 import unittest
-from unittest.mock import patch
-import requests
-from signals import book_trends as book, trend_data
+from signals import book_trends as book
 from signals.nba_trends import NBAForm, Prior, choose, form, votes
 
 DAY = dt.date(2026, 12, 18)
@@ -34,11 +32,8 @@ class NBAPaper(unittest.TestCase):
     def test_single_stake_many_votes_and_missing_total(self):
         t = NBAForm(allowed=105, win=0.7, margin=5, cover5=4, prev_tov=17, rest=2)
         o = NBAForm(allowed=110, win=0.35, margin=0, prev_cover=-1, rest=3)
-        row = book.ticket(
-            {"league": "nba", "teams": ["A", "B"]},
-            [t, o],
-            ("Book", [-150, 130], [-3, 3], [-105, -115], None),
-        )
+        board = dict(ml=[0.59, 0.41], spreads=[-3, 3], total=None)
+        row = book.ticket({"league": "nba", "teams": ["A", "B"]}, [t, o], board)
         self.assertEqual(row["rules"], ["record", "favorite", "rest", "defense"])
         self.assertEqual((row["side"], row["units"], row["against"]), (0, 1, 0))
         json.dumps(row, allow_nan=False)
@@ -59,52 +54,12 @@ class NBAPaper(unittest.TestCase):
         push = NBAForm(win=0.51, prev_margin=3, prev_cover=0, rest=2)
         self.assertEqual(votes([a, push], 230, [2, 2], [1, -1]), [[], []])
 
-    def test_summary_uses_team_total_and_signed_close(self):
-        data = {
-            "header": {"id": "100"},
-            "pickcenter": [
-                {"provider": {"name": "Live"}, "spread": 5},
-                {
-                    "provider": {"name": "DraftKings"},
-                    "spread": 4,
-                    "pointSpread": {
-                        "home": {"close": {"line": "-3"}},
-                        "away": {"close": {"line": "+3"}},
-                    },
-                },
-            ],
-            "boxscore": {
-                "teams": [
-                    {
-                        "team": {"id": "20"},
-                        "homeAway": "home",
-                        "statistics": [
-                            {"name": "turnovers", "displayValue": "16"},
-                            {"name": "totalTurnovers", "displayValue": "17"},
-                        ],
-                    }
-                ]
-            },
-        }
-        with patch.object(trend_data, "get", return_value=data):
-            self.assertEqual(
-                trend_data._nba_summary.__wrapped__("100"), {"20": (-3, 17)}
-            )
-        self.assertEqual(
-            trend_data._prior_lines([{"provider": {"name": "Book"}, "spread": 4}]),
-            {"home": 4, "away": -4},
-        )
-
-    def test_missing_summaries_preserve_score_rules(self):
-        histories = {"1": {"10": Prior(DAY - dt.timedelta(days=2), 110, 100)}}
-        with patch.object(
-            trend_data, "_nba_summary", side_effect=requests.Timeout
-        ), self.assertLogs("signals.trend_data", level="WARNING"):
-            trend_data._supplement(histories, {"10"})
-        t = form(list(histories["1"].values()), DAY)
+    def test_missing_lines_preserve_score_rules(self):
+        t = form([Prior(DAY - dt.timedelta(days=2), 110, 100)], DAY)
         self.assertTrue(math.isnan(t.prev_cover))
         self.assertEqual(
-            votes([t, NBAForm(110)], 220, [2, 2], [1, -1]), [["nba_defense_220_v1"], []]
+            votes([t, NBAForm(110)], 220, [2, 2], [1, -1]),
+            [["nba_defense_220_v1"], []],
         )
 
     def test_turnover_comparison_and_handicap_limit(self):

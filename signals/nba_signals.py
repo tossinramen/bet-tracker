@@ -11,6 +11,7 @@ from pathlib import Path
 import discord
 
 from .markets import BOOK, KALSHI, cost, get, schedule, settle, trade_history
+from .injuries import BLOCKED
 from .moneyline import buy_share_pick, send_pick
 
 log = logging.getLogger(__name__)
@@ -270,17 +271,10 @@ class NBAAlerts:
         if not pending:
             return
         try:
-            injuries = await self.call(self.injuries)
+            injuries = await self.call(self.injuries, self.norm)
         except Exception as exc:
-            log.warning("NBA injury data unavailable for prop check: %s", exc)
-            injuries = {}
-        statuses = {
-            self.norm(inj.get("athlete", {}).get("displayName", "")): str(
-                inj.get("status") or ""
-            ).lower()
-            for team in injuries.values()
-            for inj in team
-        }
+            log.warning("NBA props held, no injury data: %s", exc)
+            return
         market_keys = {(g["slug"], p["cat"]): g for g, i, p in pending}
         batches = await asyncio.gather(
             *(self.call(prop_markets, g, cat) for (_, cat), g in market_keys.items()),
@@ -293,16 +287,18 @@ class NBAAlerts:
             if isinstance(ms, Exception):
                 log.warning("NBA prop market unavailable: %s", ms)
                 continue
-            status = statuses.get(self.norm(p["n"]), "")
-            if status in ("out", "doubtful", "suspended", "inactive"):
+            if not {c.upper() for c in g["slug"].split("-")[1:3]} <= injuries["teams"]:
+                log.warning("NBA prop held, %s not in injury data", g["slug"])
+                continue
+            status = injuries["status"].get(self.norm(p["n"]), "")
+            if status in BLOCKED:
+                log.info("NBA prop skipped, %s is %s", p["n"], status)
                 continue
             r = prop_quote(p, ms, self.norm)
             if not r:
                 continue
-            if len(injuries) < 15 or status in ("questionable", "day-to-day"):
-                r["warning"] = "Check availability before entry. " + (
-                    status.title() if status else "Injury feed unavailable."
-                )
+            if status == "questionable":
+                r["warning"] = "Check availability before entry. Questionable."
             r.update(rank=i, ts=g["start"] - 1200)
             alerts.append((g, r))
         for g, r in sorted(alerts, key=lambda x: -x[1]["ev"]):

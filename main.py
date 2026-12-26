@@ -37,6 +37,7 @@ from signals.ncaab_signals import NCAABAlerts
 from signals.nfl_signals import NFLAlerts
 from signals.nhl_signals import NHLAlerts
 from signals.book_trends import BookTrends
+from signals.injuries import fetch as fetch_prop_injuries
 
 load_dotenv()
 
@@ -7371,7 +7372,7 @@ async def ncaab_alert_loop() -> None:
 
 
 nba_alerts = NBAAlerts(DATA_DIR, BET_SIGNAL_CHANNEL_ID, fetch_nba_top20_log,
-                       fetch_nba_injuries, _nba_norm, _load_bet_signals)
+                       fetch_prop_injuries, _nba_norm, _load_bet_signals)
 
 
 @tasks.loop(seconds=45)

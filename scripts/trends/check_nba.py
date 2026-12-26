@@ -1,4 +1,4 @@
-﻿"""Audit the live NBA averages against the local log and compare exact ATS selections."""
+"""Audit the live NBA averages against the local log and compare exact ATS selections."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -8,9 +8,9 @@ import json
 import pandas as pd
 
 from signals.markets import get
-from signals.trend_data import nba_allowed
 from signals.trend_rules import nba_pick
 from .download import CACHE
+from .espn_nba import nba_allowed
 from .nba_spreads import games
 
 

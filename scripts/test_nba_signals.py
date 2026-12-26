@@ -168,6 +168,11 @@ class Decisions(unittest.TestCase):
         )
 
 
+CLEAR = dict(
+    teams={c.upper() for c in GAME["slug"].split("-")[1:3]}, status={}, source="lineups"
+)
+
+
 class Delivery(unittest.IsolatedAsyncioTestCase):
     async def test_persistent_dedup_and_independent_props(self):
         with tempfile.TemporaryDirectory() as data:
@@ -175,7 +180,7 @@ class Delivery(unittest.IsolatedAsyncioTestCase):
             def service():
                 card = {"days": {"2026-12-25": {"picks": [PICK]}}}
                 engine = n.NBAAlerts(
-                    data, 123, lambda: card, lambda: {}, str.lower, lambda: []
+                    data, 123, lambda: card, lambda norm: CLEAR, str.lower, lambda: []
                 )
                 engine.games = {GAME["slug"]: GAME}
                 engine.refresh_at = START
@@ -228,24 +233,37 @@ class Delivery(unittest.IsolatedAsyncioTestCase):
                 send.assert_awaited_once()
                 self.assertIn("2u", send.await_args.kwargs["embed"].title)
 
-    async def test_no_post_when_unavailable(self):
-        with tempfile.TemporaryDirectory() as data:
-            engine = n.NBAAlerts(
-                data,
-                123,
-                lambda: {"days": {"2026-12-25": {"picks": [PICK]}}},
-                lambda: {
-                    "team": [
-                        {"athlete": {"displayName": "Demo Guard"}, "status": "Out"}
-                    ]
-                },
-                str.lower,
-                lambda: [],
-            )
-            bot = Mock()
-            with patch.object(n, "prop_markets", return_value=[MARKET]):
+    async def test_props_need_current_injury_data(self):
+        def down(norm):
+            raise ValueError("No current NBA injury source")
+
+        name = PICK["n"].lower()
+        for source, posts in (
+            (lambda norm: CLEAR, 1),
+            (lambda norm: dict(CLEAR, status={name: "questionable"}), 1),
+            (lambda norm: dict(CLEAR, status={name: "out"}), 0),
+            (lambda norm: dict(CLEAR, status={name: "doubtful"}), 0),
+            (lambda norm: dict(CLEAR, teams={"LAL"}), 0),
+            (down, 0),
+        ):
+            with tempfile.TemporaryDirectory() as data, patch.object(
+                n, "prop_markets", return_value=[MARKET]
+            ), patch.object(n, "time", Mock(time=lambda: START - 1199)):
+                engine = n.NBAAlerts(
+                    data,
+                    123,
+                    lambda: {"days": {"2026-12-25": {"picks": [PICK]}}},
+                    source,
+                    str.lower,
+                    lambda: [],
+                )
+                engine.sent = {}
+                bot = Mock()
+                send = bot.get_channel.return_value.send = AsyncMock(
+                    return_value=Mock(id=9)
+                )
                 await engine.scan_props(bot, [GAME])
-                bot.get_channel.assert_not_called()
+                self.assertEqual(send.await_count, posts)
 
 
 if __name__ == "__main__":

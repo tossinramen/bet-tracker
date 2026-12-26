@@ -77,7 +77,7 @@ Set `BET_SIGNAL_MENTION_USER_ID` to one Discord user ID to ping that user on eve
 
 For NFL games the bot checks Polymarket moneylines an hour before kickoff. The [original signal](scripts/nfl_research.md) has first priority. If it passes and a valid snapshot exists, nine historical rules vote on a 1u paper pick. Ties pass. A qualifying original signal retains its quote window even if its ask is too high. The bot posts at most one NFL moneyline pick per game and grades at the saved ask in `data/nfl_alerts.json`. Replies include the combined record and a trend-only breakdown.
 
-The NFL and NHL sportsbook paper trackers check at T−60 and NBA checks at T−20. They read the displayed pregame prices via ESPN, grade the saved line against the final score and never place orders. Set an override to `0` to disable its tracker. A blank or missing override uses the default channel.
+The NFL and NHL trend trackers check at T−60 and NBA checks at T−20. They use the main Polymarket line and its live ask. Kalshi supplies the price if Polymarket is unavailable or has no main line. Picks are graded after fees from the settlement of the market they were priced on, and no orders are placed. Set an override to `0` to disable its tracker. A blank or missing override uses the default channel.
 
 | Paper tracker | Channel override | Default | Ledger |
 |---|---|---|---|
@@ -85,11 +85,17 @@ The NFL and NHL sportsbook paper trackers check at T−60 and NBA checks at T−
 | NHL home moneyline, two road-team fades | `NHL_TREND_CHANNEL_ID` | Existing NBA/NHL signal channel | `data/nhl_trend_alerts.json` |
 | NBA spread, ten paper rules | `NBA_ATS_CHANNEL_ID` | Existing NBA/NHL signal channel | `data/nba_ats_alerts.json` |
 
-The [NBA spread tracker](scripts/trends/NBA_SPREADS.md) evaluates ten regular-season rules at T−20, including the original lower-points-allowed rule. It skips the NBA Cup championship. Each rule gets one vote and abstains if it matches both sides. The side with more votes gets one 1u paper pick and ties pass. The saved quote lists supporting and opposing rule IDs. ESPN schedules and prior game summaries supply the results, turnover counts and past spreads. Missing statistics disable the affected rules. Live quotes can differ from the archived closing prices. NBA moneylines and props remain independent.
+The [NBA spread tracker](scripts/trends/NBA_SPREADS.md) evaluates ten regular-season rules at T−20, including the original lower-points-allowed rule. It skips the NBA Cup championship. Each rule gets one vote and abstains if it matches both sides. The side with more votes gets one 1u paper pick and ties pass. The saved quote lists supporting and opposing rule IDs. Team turnovers come from the file our NBA model publishes with each update. Until a game is in it, only the three rules that need turnovers sit out. Results and past spreads come from `data/nba_results.json`, which the bot extends by itself from Polymarket. A missing prior score makes both teams pass, and a missing past spread disables only the rules that need it. Live quotes can differ from the archived closing prices. NBA moneylines and props remain independent.
 
-The NHL tracker backs the home team when the visitor won exactly one of its last four and the home team averages at least four goals, or when the visitor is an underdog on consecutive days. Both rules together still risk 1u. These cards are independent of the existing exchange alerts, so the same game can appear in both and picks can differ. The bot uses nflverse schedules, weekly stats and play-by-play plus official NHL regular-season schedules. Missing inputs can cause a pass. Sportsbook lines at T−60 may differ from historical closing lines.
+The NHL tracker backs the home team when the visitor won exactly one of its last four and the home team averages at least four goals, or when the visitor is an underdog on consecutive days. Both rules together still risk 1u. These cards are independent of the existing exchange alerts, so the same game can appear in both and picks can differ. The bot uses nflverse schedules, weekly stats and play-by-play plus official NHL regular-season schedules. Missing inputs can cause a pass. Exchange lines at T−60 may differ from historical closing lines.
 
-Deploy `main.py` and the entire `signals/` folder together and restart the service. The live bot needs no offline research files or new dependencies.
+Deploy `main.py` and the entire `signals/` folder together and restart the service. The live bot needs no new dependencies. It needs one data file, `data/nba_results.json`, built once per season on a PC and uploaded to the server's `data/` folder. Do not upload the rest of `data/`, which would overwrite live bets. Do not upload the file again mid-season unless the server copy is lost, because the server copy keeps growing.
+
+```bash
+python -m scripts.trends.seed_nba_results <folder with the season's logs and lines> 2026-27
+```
+
+NBA props are checked against a current injury list before posting. Players listed out, doubtful or suspended are skipped, and questionable players carry a warning. If no current list covers the game, its props are held until one does.
 
 Run the research and tests offline from the project root.
 

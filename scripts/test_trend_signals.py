@@ -1,4 +1,4 @@
-﻿"""Paper trend decisions, source alignment, restart safety and grading."""
+"""Paper trend decisions, source alignment, restart safety and grading."""
 
 import datetime as dt
 import json
@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from signals import book_trends as book, moneyline, nfl_signals, trend_data
 from signals.trend_rules import Form, nfl_pick, nhl_reasons, nba_pick
 from signals.nba_trends import NBAForm
+from scripts.trends import espn_nba
 
 START = 1798320600
 GAME = dict(
@@ -20,36 +21,6 @@ GAME = dict(
     fee=0.05,
 )
 FORMS = [Form(False, prev_allowed=13, pass_rate=0.1), Form(True, allowed=20)]
-
-
-def scoreboard():
-    return dict(
-        id="41",
-        date="2026-12-26T21:30Z",
-        season={"type": 2},
-        status={"type": {"name": "STATUS_SCHEDULED", "completed": False}},
-        competitions=[
-            dict(
-                competitors=[
-                    dict(homeAway="home", team={"abbreviation": "IND"}, score="17"),
-                    dict(homeAway="away", team={"abbreviation": "CIN"}, score="14"),
-                ],
-                odds=[
-                    dict(
-                        provider={"name": "Test Book"},
-                        moneyline={
-                            "home": {"close": {"odds": "-140"}},
-                            "away": {"close": {"odds": "+120"}},
-                        },
-                        pointSpread={
-                            "home": {"close": {"line": "-3", "odds": "-108"}},
-                            "away": {"close": {"line": "+3", "odds": "-112"}},
-                        },
-                    )
-                ],
-            )
-        ],
-    )
 
 
 class Rules(unittest.TestCase):
@@ -93,10 +64,10 @@ class Rules(unittest.TestCase):
             event(17, 140),
         ]
         day = dt.date(2026, 12, 16)
-        self.assertEqual(trend_data.nba_allowed(games, "1", "16", day, 2027), 103)
-        self.assertIsNone(trend_data.nba_allowed(games[3:], "1", "16", day, 2027))
+        self.assertEqual(espn_nba.nba_allowed(games, "1", "16", day, 2027), 103)
+        self.assertIsNone(espn_nba.nba_allowed(games[3:], "1", "16", day, 2027))
         with self.assertRaises(ValueError):
-            trend_data.nba_allowed(games, "1", "18", day, 2027)
+            espn_nba.nba_allowed(games, "1", "18", day, 2027)
 
     def test_base_has_priority_and_stale_is_a_pass(self):
         with patch.object(nfl_signals, "nfl_match") as match, patch.object(
@@ -189,117 +160,119 @@ class Rules(unittest.TestCase):
             forms = trend_data.nhl_match(START, ["TB", "FLA"])
         self.assertEqual(len(nhl_reasons(*forms, True)), 2)
         self.assertEqual(len(nhl_reasons(*forms, False)), 1)
-        g = dict(league="nhl", teams=["TB", "FLA"])
-        row = book.ticket(g, forms, ("Book", [140, -160], [0, 0], [140, -160]))
+        g = dict(league="nhl", teams=["Lightning", "Panthers"])
+        board = dict(ml=[0.42, 0.58], spreads=None, total=None)
+        row = book.ticket(g, forms, board)
         self.assertEqual(
-            (row["team"], row["price"], row["units"], len(row["reasons"])),
-            ("FLA", -160, 1, 2),
+            (row["team"], row["label"], row["units"], len(row["reasons"])),
+            ("Panthers", "Panthers ML", 1, 2),
         )
         self.assertIsNone(
             book.ticket(
                 g,
                 [Form(False, rest=2, last4=1), Form(True, avg_score=3.999)],
-                ("Book", [140, -160], [0, 0], [140, -160]),
+                board,
             )
         )
-
-    def test_grades_at_saved_line(self):
-        e = scoreboard()
-        g = dict(slug=e["id"], teams=book.codes(e), league="nfl")
-        row = book.ticket(g, (FORMS, 16, False), book.market(e, "nfl"))
-        self.assertIsNone(book.settle_book(row, e))
-        e["status"]["type"] = dict(name="STATUS_FINAL", completed=True)
-        self.assertEqual(book.settle_book(row, e), ("push", 0.0))
-        e["competitions"][0]["competitors"][1]["score"] = "20"
-        self.assertAlmostEqual(book.settle_book(row, e)[1], 100 / 112)
-        e["competitions"][0]["competitors"][1]["score"] = "10"
-        self.assertEqual(book.settle_book(row, e), ("lost", -1))
-        e["status"]["type"]["name"] = "STATUS_CANCELED"
-        self.assertEqual(book.settle_book(row, e), ("void", 0.0))
-        e["competitions"][0]["odds"][0]["pointSpread"]["home"]["close"]["line"] = "-4"
-        self.assertIsNone(book.market(e, "nfl"))
+        self.assertEqual(trend_data.NHL_CODES["LAS"], "VGK")
 
 
 class Delivery(unittest.IsolatedAsyncioTestCase):
-    async def test_nba_paper_t20_and_grading(self):
+    async def test_nba_t20_line_saved_and_graded(self):
         bot = Mock()
         channel = bot.get_channel.return_value
         channel.send = AsyncMock(return_value=Mock(id=77))
         reply = channel.get_partial_message.return_value.reply = AsyncMock()
-        e = scoreboard()
-        e["season"]["year"] = 2027
-        c = e["competitions"][0]
-        for t, num, team in zip(c["competitors"], ["1", "2"], ["BOS", "NYK"]):
-            t["team"].update(id=num, abbreviation=team)
-        offer = c["odds"][0]
-        offer["moneyline"]["home"]["close"]["odds"] = "-110"
-        offer["moneyline"]["away"]["close"]["odds"] = "-110"
-        self.assertIsNone(
-            book.ticket(
-                dict(league="nba", teams=["NYK", "BOS"]),
-                [NBAForm(110), NBAForm(105)],
-                book.market(e, "nba"),
-            )
+        slug = "nba-nyk-bos-2026-12-26"
+        games = {slug: dict(slug=slug, start=START, teams=["Knicks", "Celtics"])}
+        board = dict(source="Polymarket", ml=[0.5, 0.5], spreads=[3, -3], total=220)
+        price = dict(
+            venue="Polymarket", condition="c", token="b", ask=0.51, fee=0.05, all_in=0.5225
         )
-        offer["overUnder"] = 220
         with tempfile.TemporaryDirectory() as folder, patch.object(
-            book, "events", return_value={"41": e}
+            book, "listed", return_value=games
+        ), patch.object(book.NBAResults, "sync"), patch.object(
+            book.NBAResults, "record_line"
+        ) as saved, patch.object(
+            book.NBAResults, "match", return_value=[NBAForm(110), NBAForm(105)]
         ), patch.object(
-            book, "nba_match", return_value=[NBAForm(110), NBAForm(105)]
-        ) as form, patch.object(
+            book.exchange, "board", return_value=board
+        ), patch.object(
+            book.exchange, "ticket", return_value=price
+        ) as buy, patch.object(
+            book.exchange, "settlement", return_value=1.0
+        ), patch.object(
             moneyline, "time"
-        ) as clock:
+        ) as clock, patch.dict(
+            "os.environ", BET_SIGNAL_MENTION_USER_ID="12345678901234567"
+        ):
             clock.time.return_value = START - 3600
             engine = book.BookTrends(folder, 123, "nba")
             await engine.tick(bot)
-            form.assert_not_called()
+            saved.assert_not_called()
             clock.time.return_value = START - 1200
+            price["ask"] = 0.61
+            await engine.tick(bot)
+            channel.send.assert_not_awaited()
+            price["ask"] = 0.51
             await engine.tick(bot)
             engine = book.BookTrends(folder, 123, "nba")
             await engine.tick(bot)
             channel.send.assert_awaited_once()
+            saved.assert_called_with(slug, [3, -3])
+            self.assertEqual(buy.call_args.args[2:], ("spread", 1))
             embed = channel.send.await_args.kwargs["embed"]
-            self.assertIn("BOS -3 (-108)", embed.title)
+            self.assertEqual(
+                channel.send.await_args.kwargs["content"], "<@12345678901234567>"
+            )
+            self.assertIn("Celtics -3", embed.title)
             self.assertIn("T−20", embed.description)
-            self.assertEqual(engine.file.name, "nba_ats_alerts.json")
-            self.assertEqual(engine.sent["41"]["probability"], 0.5)
+            self.assertIn("Polymarket ask **51¢**", embed.description)
             clock.time.return_value = START + 15000
-            c["competitors"][0]["score"] = "118"
-            c["competitors"][1]["score"] = "114"
-            e["status"]["type"] = dict(name="STATUS_FINAL", completed=True)
-            offer["pointSpread"]["home"]["close"]["line"] = "-9"
             await engine.tick(bot)
             reply.assert_awaited_once()
-            self.assertAlmostEqual(engine.sent["41"]["profit"], 100 / 108)
+            self.assertAlmostEqual(engine.sent[slug]["profit"], 1 / 0.5225 - 1)
 
-    async def test_delivery_restart_and_reply(self):
+    async def test_nfl_delivery_restart_and_push(self):
         bot = Mock()
         channel = bot.get_channel.return_value
         channel.send = AsyncMock(return_value=Mock(id=7))
         reply = channel.get_partial_message.return_value.reply = AsyncMock()
-        e = scoreboard()
+        # The slug carries the UTC date. The game is still matched by its start.
+        slug = "nfl-cin-ind-2026-12-27"
+        games = {slug: dict(slug=slug, start=START, teams=["Bengals", "Colts"])}
+        board = dict(source="Kalshi", ml=[0.42, 0.58], spreads=[3, -3], total=None)
+        price = dict(
+            venue="Kalshi", ticker="KXNFLSPREAD-X-IND3", yes=False, ask=0.5, fee=0.07, all_in=0.5175
+        )
         with tempfile.TemporaryDirectory() as folder, patch.object(
-            book, "events", return_value={"41": e}
+            book, "listed", return_value=games
         ), patch.object(
             book, "nfl_match", return_value=(FORMS, 16, False)
+        ) as match, patch.object(
+            book.exchange, "board", return_value=board
+        ), patch.object(
+            book.exchange, "ticket", return_value=price
+        ), patch.object(
+            book.exchange, "settlement", return_value="void"
         ), patch.object(
             moneyline, "time"
         ) as clock:
             clock.time.return_value = START - 3600
-            engine = book.BookTrends(folder, 123, "nfl")
-            await engine.tick(bot)
+            await book.BookTrends(folder, 123, "nfl").tick(bot)
             other = book.BookTrends(folder, 123, "nfl")
             await other.tick(bot)
             channel.send.assert_awaited_once()
-            self.assertIn(
-                "CIN +3 (-112)", channel.send.await_args.kwargs["embed"].title
-            )
+            match.assert_called_once_with(START, ["CIN", "IND"])
+            embed = channel.send.await_args.kwargs["embed"]
+            self.assertIn("Bengals +3", embed.title)
+            self.assertIn("Kalshi ask", embed.description)
             clock.time.return_value = START + 15000
-            e["status"]["type"] = dict(name="STATUS_FINAL", completed=True)
             await other.tick(bot)
             reply.assert_awaited_once()
-            self.assertIn("push", reply.await_args.args[0])
-            self.assertEqual(
-                json.loads(other.file.read_text(encoding="utf8"))["41"]["status"],
-                "done",
-            )
+            row = json.loads(other.file.read_text(encoding="utf8"))[slug]
+            self.assertEqual((row["result"], row["profit"], row["status"]), ("void", 0, "done"))
+
+
+if __name__ == "__main__":
+    unittest.main()

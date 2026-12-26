@@ -19,6 +19,15 @@ def get(url, **params):
     return r.json()
 
 
+# The latest full listing per sport, so the trend trackers do not download it a second time.
+LISTED = {}
+
+
+def listed(sport, age=600):
+    at, games = LISTED.get(sport, (0, None))
+    return games if time.time() - at < age else schedule(sport)
+
+
 def schedule(sport="nba", *, tag_slug=None, **filters):
     """Discover listed games, keeping the league slug separate from its API tag."""
     games = {}
@@ -72,6 +81,8 @@ def schedule(sport="nba", *, tag_slug=None, **filters):
             )
         if len(page) < 100:
             break
+    if not tag_slug and not filters:
+        LISTED[sport] = (time.time(), games)
     return games
 
 

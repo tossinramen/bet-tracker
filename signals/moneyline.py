@@ -172,18 +172,21 @@ class MoneylineAlerts:
         async with self.limit:
             return await asyncio.to_thread(fn, *args)
 
-    async def scan(self, bot, g, m):
-        slug = g["slug"]
-        cut = g["start"] - 60 * m
-        if slug in self.sent or not 0 <= time.time() - cut <= GRACE:
-            return
-        key = (
+    def signal_key(self, g, cut):
+        return (
             g["condition"],
             tuple(g.get("tickers", ())),
             tuple(g["tokens"]),
             g["fee"],
             cut,
         )
+
+    async def scan(self, bot, g, m):
+        slug = g["slug"]
+        cut = g["start"] - 60 * m
+        if slug in self.sent or not 0 <= time.time() - cut <= GRACE:
+            return
+        key = self.signal_key(g, cut)
         try:
             if key not in self.signals:
                 self.signals[key] = await self.call(self.read_signal, g, m)
@@ -214,6 +217,16 @@ class MoneylineAlerts:
         except Exception:
             log.exception(f"{self.label} check failed for %s at T-%s", slug, m)
 
+    def settlement(self, row):
+        price = settle(row)
+        return grade_result(row, price) if price is not None else None
+
+    def result_message(self, row):
+        return (
+            f"**{row['team']} ML** {row['result']} · {row['profit']:+.2f}u at {cents(row['ask'])} ask\n"
+            + record(self.sent.values(), self.label)
+        )
+
     async def grade(self, bot):
         for row in list(self.sent.values()):
             if (
@@ -223,10 +236,10 @@ class MoneylineAlerts:
                 continue
             try:
                 if row["status"] == "pending":
-                    price = await self.call(settle, row)
-                    if price is None:
+                    result = await self.call(self.settlement, row)
+                    if result is None:
                         continue
-                    outcome, net = grade_result(row, price)
+                    outcome, net = result
                     row.update(result=outcome, profit=net, status="graded")
                     self.save()
                 channel = bot.get_channel(self.channel_id) or await bot.fetch_channel(
@@ -235,8 +248,7 @@ class MoneylineAlerts:
                 msg = channel.get_partial_message(row["message_id"])
                 try:
                     await msg.reply(
-                        f"**{row['team']} ML** {row['result']} · {row['profit']:+.2f}u at {cents(row['ask'])} ask\n"
-                        + record(self.sent.values(), self.label),
+                        self.result_message(row),
                         mention_author=False,
                         allowed_mentions=discord.AllowedMentions.none(),
                     )

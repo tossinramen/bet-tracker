@@ -1,0 +1,72 @@
+﻿<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NBA · Spread research</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f6fa;color:#172b42;font:15px/1.5 system-ui,sans-serif}
+main{margin:auto;max-width:1660px;padding:2.5vw 3vw}header{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px}
+h1{font-size:clamp(25px,3vw,38px);letter-spacing:-1.3px;margin:4px 0}p{margin:5px 0 12px}
+small{font-weight:700;letter-spacing:1.4px;text-transform:uppercase;color:#006a60}
+nav{display:flex;gap:6px;flex-wrap:wrap}button,input,select{font:inherit;color:inherit;cursor:pointer;border:1px solid #d2dbe3;border-radius:8px;background:white;padding:9px 13px}
+button[aria-pressed=true]{background:#123651;color:white;border-color:#123651}
+input{cursor:text;width:min(360px,100%)}section{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin:20px 0 10px}
+#count{margin-left:auto;font-weight:650}.scroll{max-height:66vh;overflow:auto;border:1px solid #d2dbe3;border-radius:10px;background:white}
+table{width:100%;border-spacing:0;font-size:14px;font-variant-numeric:tabular-nums}th{position:sticky;top:0;background:#143451;color:white;text-align:right;z-index:1}
+th button{font-size:13px;font-weight:600;background:none;border:none;white-space:nowrap;padding:14px 9px}
+td{padding:13px 10px;border-bottom:1px solid #e6ebf0;text-align:right;white-space:nowrap}td:nth-child(2),th:nth-child(2),td:first-child,th:first-child{text-align:left}
+td:nth-child(2){min-width:310px;white-space:normal}tr:nth-child(even){background:#f6f9fc}tbody tr:hover{background:#e1f2f0}
+.plus{color:#006956;font-weight:650}.minus{color:#ac3131;font-weight:650}.active{background:#e2f5ef;color:#005d51}
+details{margin-top:16px;max-width:900px}summary{cursor:pointer;font-weight:650}footer{color:#465d72;font-size:13px;margin-top:15px}
+@media(max-width:650px){section{gap:6px;margin-top:10px}td:nth-child(2){min-width:200px}main{padding:14px}.scroll{max-height:60vh}}
+</style></head><body><main>
+<header><div><small>NBA · regular season · through Dec 23, 2026</small><h1>Against the spread</h1></div>
+<nav><button id="all" aria-pressed="true">All 203 trends</button><button id="paper" aria-pressed="false">10 paper rules</button></nav></header>
+<p id="intro"></p>
+<section><input type="search" id="filter" placeholder="Search trends or rule IDs" aria-label="Search trends">
+<select id="view" aria-label="Filter trends"><option value="all">All results</option><option value="active">Added to paper bot</option><option value="overlap">Skipped for overlap</option><option value="win">60%+ combined wins</option></select>
+<span id="count" aria-live="polite"></span></section>
+<div class="scroll"><table><thead></thead><tbody></tbody></table></div>
+<footer>Risk of 1u per game at archived sportsbook prices. Click a heading to sort. These choices used both seasons’ results and need independent testing. Overlapping profits cannot be added.</footer>
+<details><summary>How the rules work</summary>
+<p>All conditions must hold. “Opponent” applies to the remaining conditions on that row. Comparisons use pregame season averages. ATS margin is scoring margin plus the signed spread. Both rested means at least one full day off for each team. Win probability removes the margin from both moneylines.</p>
+<p>Extra rules needed 60+ bets overall, 15+ this season, at least 60% wins overall and 55% each season, +10u overall and +2u this season. Going down the profit ranking, a candidate was skipped if it shared 40% or more of the smaller game list with any retained rule.</p>
+<p>Each rule gets one vote and abstains if it matches both teams. A tied vote skips the game. The 10-rule replay had 47 disagreements, including 30 ties. The paper bot uses prices 20 minutes before tipoff, which can differ from the archived lines.</p></details>
+</main>
+<script>
+const data=/*DATA*/,bot=/*BOT*/;
+const el=id=>document.getElementById(id);
+let paper=false,key="Rank",direction=1;
+function render(){
+ const rows=paper?bot:data, cols=Object.keys(rows[0]);
+ const filter=el("filter").value.trim().toLowerCase(), view=el("view").value;
+ const items=rows.filter(r=>Object.values(r).join(" ").toLowerCase().includes(filter)
+ && (view==="all"||view==="win"&&r["Win %"]>=0.6||view==="active"&&r["Paper ID"]||view==="overlap"&&r.Screen.startsWith("Overlap")));
+ if(key) items.sort((a,b)=>direction*(typeof a[key]==="number"?a[key]-b[key]:a[key].localeCompare(b[key],"en",{numeric:true})));
+ el("count").textContent=items.length+" of "+rows.length+" rows";
+ const head=document.querySelector("thead"),body=document.querySelector("tbody");
+ head.replaceChildren();body.replaceChildren();
+ const tr=head.insertRow();
+ for(const c of cols){
+   const h=document.createElement("th"),button=document.createElement("button");
+   button.textContent=c+(key===c?(direction===1?" ↑":" ↓"):"");
+   button.onclick=()=>{direction=key===c?-direction:-1;key=c;render()};
+   h.append(button);tr.append(h);
+ }
+ for(const r of items){
+   const row=body.insertRow();
+   for(const c of cols){
+     const cell=row.insertCell(),v=r[c];
+     cell.textContent=c.endsWith(" u")?(v>=0?"+":"")+v.toFixed(2):c.endsWith("%")?(100*v).toFixed(1)+"%":v;
+     if(c.endsWith(" u"))cell.className=v>=0?"plus":"minus";
+     if(c==="Screen"&&r["Paper ID"])cell.className="active";
+   }
+ }
+}
+function tab(isPaper){
+ paper=isPaper;key=paper?"":"Rank";direction=1;
+ el("all").setAttribute("aria-pressed",String(!paper));el("paper").setAttribute("aria-pressed",String(paper));
+ el("filter").value="";el("view").value="all";el("view").hidden=paper;
+ el("intro").textContent=paper?"Eight requested rules and two extras. The last two summary rows show one pick per game across each group.":"203 of 796 candidates earned a profit in 2026–27 so far. Seven are in the bot alongside three from the original search.";
+ document.querySelector(".scroll").scrollTo(0,0);render()
+}
+el("filter").oninput=render;el("view").onchange=render;el("all").onclick=()=>tab(false);el("paper").onclick=()=>tab(true);tab(false);
+</script></body></html>

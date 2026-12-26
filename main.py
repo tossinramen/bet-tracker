@@ -36,6 +36,7 @@ from signals.nba_signals import NBAAlerts
 from signals.ncaab_signals import NCAABAlerts
 from signals.nfl_signals import NFLAlerts
 from signals.nhl_signals import NHLAlerts
+from signals.book_trends import BookTrends
 
 load_dotenv()
 
@@ -273,6 +274,9 @@ NBA_FLOW_RLM_MIN_BUYS = 2000
 NBA_FLOW_BIG_BET = 1000
 BET_SIGNAL_CHANNEL_ID = 1585281249038045327
 NFL_PAPER_CHANNEL_ID = int(os.getenv("NFL_PAPER_CHANNEL_ID") or 0)
+NFL_ATS_CHANNEL_ID = int(os.getenv("NFL_ATS_CHANNEL_ID") or NFL_PAPER_CHANNEL_ID)
+NHL_TREND_CHANNEL_ID = int(os.getenv("NHL_TREND_CHANNEL_ID") or BET_SIGNAL_CHANNEL_ID)
+NBA_ATS_CHANNEL_ID = int(os.getenv("NBA_ATS_CHANNEL_ID") or BET_SIGNAL_CHANNEL_ID)
 NCAAB_PAPER_CHANNEL_ID = int(os.getenv("NCAAB_PAPER_CHANNEL_ID") or 0)
 BET_SIGNAL_FILE = os.path.join(DATA_DIR, "bet_signals.json")
 BET_SIGNAL_GRADE_HOURS = 4
@@ -2346,6 +2350,7 @@ class MyBot(commands.Bot):
         if not nba_alert_loop.is_running(): nba_alert_loop.start()
         if not nhl_alert_loop.is_running(): nhl_alert_loop.start()
         if NFL_PAPER_CHANNEL_ID and not nfl_alert_loop.is_running(): nfl_alert_loop.start()
+        if book_trends and not book_trend_loop.is_running(): book_trend_loop.start()
         if NCAAB_PAPER_CHANNEL_ID and not ncaab_alert_loop.is_running(): ncaab_alert_loop.start()
         if not nba_top20_loop.is_running(): nba_top20_loop.start()
 
@@ -7336,6 +7341,22 @@ async def nfl_alert_loop() -> None:
         await nfl_alerts.tick(bot)
     except Exception:
         log.exception("NFL paper alert pass failed")
+
+
+book_trends = [
+    BookTrends(DATA_DIR, channel, sport)
+    for sport, channel in (("nfl", NFL_ATS_CHANNEL_ID), ("nhl", NHL_TREND_CHANNEL_ID), ("nba", NBA_ATS_CHANNEL_ID))
+    if channel
+]
+
+
+@tasks.loop(seconds=45)
+async def book_trend_loop() -> None:
+    for tracker in book_trends:
+        try:
+            await tracker.tick(bot)
+        except Exception:
+            log.exception("%s paper alert pass failed", tracker.label)
 
 
 ncaab_alerts = NCAABAlerts(DATA_DIR, NCAAB_PAPER_CHANNEL_ID, _kalshi_events, _load_bet_signals)

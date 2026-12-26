@@ -75,9 +75,25 @@ Set `NCAAB_PAPER_CHANNEL_ID` to enable men's college basketball alerts. The bot 
 
 Set `BET_SIGNAL_MENTION_USER_ID` to one Discord user ID to ping that user on every new positive-unit strategy pick in the NBA, NHL, NFL and NCAAB alert channels. This includes NBA props. Passes and grading replies stay silent. Leave it unset to disable mentions.
 
-For NFL games the bot checks Polymarket moneylines an hour before kickoff. It posts at most one experimental alert per game, records the quoted ask in `data/nfl_alerts.json` and replies with the simulated result after settlement. It places no orders. [Read the NFL replay and limitations](scripts/nfl_research.md) before interpreting the results.
+For NFL games the bot checks Polymarket moneylines an hour before kickoff. The [original signal](scripts/nfl_research.md) has first priority. If it passes and a valid snapshot exists, nine historical rules vote on a 1u paper pick. Ties pass. A qualifying original signal retains its quote window even if its ask is too high. The bot posts at most one NFL moneyline pick per game and grades at the saved ask in `data/nfl_alerts.json`. Replies include the combined record and a trend-only breakdown.
+
+The NFL and NHL sportsbook paper trackers check at T−60 and NBA checks at T−20. They read the displayed pregame prices via ESPN, grade the saved line against the final score and never place orders. Set an override to `0` to disable its tracker. A blank or missing override uses the default channel.
+
+| Paper tracker | Channel override | Default | Ledger |
+|---|---|---|---|
+| NFL spread, ten-rule vote | `NFL_ATS_CHANNEL_ID` | NFL paper channel | `data/nfl_ats_alerts.json` |
+| NHL home moneyline, two road-team fades | `NHL_TREND_CHANNEL_ID` | Existing NBA/NHL signal channel | `data/nhl_trend_alerts.json` |
+| NBA spread, ten paper rules | `NBA_ATS_CHANNEL_ID` | Existing NBA/NHL signal channel | `data/nba_ats_alerts.json` |
+
+The [NBA spread tracker](scripts/trends/NBA_SPREADS.md) evaluates ten regular-season rules at T−20, including the original lower-points-allowed rule. It skips the NBA Cup championship. Each rule gets one vote and abstains if it matches both sides. The side with more votes gets one 1u paper pick and ties pass. The saved quote lists supporting and opposing rule IDs. ESPN schedules and prior game summaries supply the results, turnover counts and past spreads. Missing statistics disable the affected rules. Live quotes can differ from the archived closing prices. NBA moneylines and props remain independent.
+
+The NHL tracker backs the home team when the visitor won exactly one of its last four and the home team averages at least four goals, or when the visitor is an underdog on consecutive days. Both rules together still risk 1u. These cards are independent of the existing exchange alerts, so the same game can appear in both and picks can differ. The bot uses nflverse schedules, weekly stats and play-by-play plus official NHL regular-season schedules. Missing inputs can cause a pass. Sportsbook lines at T−60 may differ from historical closing lines.
+
+Deploy `main.py` and the entire `signals/` folder together and restart the service. The live bot needs no offline research files or new dependencies.
 
 Run the research and tests offline from the project root.
+
+The [situational trend study](scripts/trends/RESULTS.md) compares NFL, NHL and NBA moneyline alerts with historical team trends. Its [replay guide](scripts/trends/HANDOFF.md) describes the separate local data and research dependencies.
 
 ```bash
 python -m scripts.backtest_nfl

@@ -7397,6 +7397,10 @@ async def ncaab_alert_loop() -> None:
 
 nba_alerts = NBAAlerts(DATA_DIR, NBA_PICKS_CHANNEL_ID, fetch_nba_top20_log,
                        fetch_prop_injuries, _nba_norm, _load_bet_signals, NBA_PROPS_CHANNEL_ID)
+# Each checks the other before posting: agreement adds a unit to the moneyline, a conflict posts neither.
+for _tracker in book_trends:
+    if _tracker.league == "nba":
+        nba_alerts.partner, _tracker.partner = _tracker, nba_alerts
 
 
 @tasks.loop(time=DAILY_RECORD_TIME)

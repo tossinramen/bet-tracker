@@ -199,6 +199,13 @@ class MoneylineAlerts:
             row = await self.call(self.quote, g, signal)
             if not row or time.time() > cut + GRACE or slug in self.sent:
                 return
+            row = await self.review(g, row, cut)
+            if not row or time.time() > cut + GRACE or slug in self.sent:
+                return
+            if row.get("status") == "skipped":
+                self.sent[slug] = row
+                self.save()
+                return
             message = self.embed(row)
             # Reserve before sending so an ambiguous timeout cannot create a second pick.
             row.update(
@@ -218,6 +225,10 @@ class MoneylineAlerts:
             log.info(f"{self.label} alert %s at T-%s (%su)", slug, m, row["units"])
         except Exception:
             log.exception(f"{self.label} check failed for %s at T-%s", slug, m)
+
+    async def review(self, g, row, cut):
+        """Last look before posting. None retries on the next pass."""
+        return row
 
     def settlement(self, row):
         price = settle(row)

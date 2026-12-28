@@ -6,7 +6,7 @@ import time
 
 import discord
 
-from . import exchange, nba_trends
+from . import exchange, nba_agree, nba_trends
 from .markets import listed
 from .moneyline import MoneylineAlerts, cents, grade_result
 from .nba_results import NBAResults
@@ -100,6 +100,8 @@ class BookTrends(MoneylineAlerts):
         # One event is about 2 MB, so only two games are read at a time.
         self.limit = asyncio.Semaphore(2)
         self.results = NBAResults(data_dir) if league == "nba" else None
+        self.partner = None  # the NBA price-move tracker, set in main.py
+        self.sides = {}
 
     def games_for_alerts(self):
         games = games_by_start(self.league, listed(self.league))
@@ -131,6 +133,31 @@ class BookTrends(MoneylineAlerts):
             return None
         return dict(row, **price, quoted=int(time.time()))
 
+    async def opinion(self, slug):
+        """The team the rules back at the current line, or None. Raises if unreadable."""
+        if slug in (self.sent or {}):
+            return self.sent[slug]["team"]
+        if slug in self.sides:
+            return self.sides[slug]
+        g = self.games[slug]
+        context = await self.call(self.read_signal, g, self.checks[0])
+        board = await self.call(exchange.board, g, NEED[self.league])
+        if not board:
+            raise ValueError("No usable line")
+        row = ticket(g, context, board)
+        # Keep the first side, so a line moving mid-check cannot reverse the answer.
+        return self.sides.setdefault(slug, row["team"]) if row else None
+
+    async def review(self, g, row, cut):
+        if self.league != "nba":
+            return row
+        if self.sides.setdefault(g["slug"], row["team"]) != row["team"]:
+            return None
+        verdict = await nba_agree.compare(self.partner, g["slug"], row["team"], cut)
+        if verdict == "conflict":
+            return nba_agree.skipped(row)
+        return verdict and dict(row, agreement=verdict)
+
     def embed(self, row):
         count = f" · votes {len(row['reasons'])}–{row['against']}"
         url = (
@@ -146,6 +173,7 @@ class BookTrends(MoneylineAlerts):
             description=f"vs {row['other']} · <t:{row['start']}:F>\n"
             f"{row['venue']} ask **{cents(row['ask'])}** · T−{self.checks[0]}{count}\n"
             + "\n".join("• " + s for s in row["reasons"])
+            + ("\n**Price move agrees**" if row.get("agreement") == "agree" else "")
             + f"\n**{1/row['all_in']:.3f}×** after fees · win +{1/row['all_in']-1:.2f}u · loss −1u",
         ).set_footer(text="Paper pick · No orders placed")
 

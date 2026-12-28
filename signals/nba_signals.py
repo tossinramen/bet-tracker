@@ -11,6 +11,7 @@ from pathlib import Path
 import discord
 
 from .markets import BOOK, KALSHI, cost, get, schedule, settle, trade_history
+from . import nba_agree
 from .injuries import BLOCKED
 from .moneyline import buy_share_pick, send_pick
 
@@ -163,6 +164,10 @@ def embed(game, r):
             f"Polymarket ask **{100*r['ask']:.2f}¢** · max **{100*r['limit']:.2f}¢**",
             f"Odds at ask **{1/r['all_in']:.3f}** after est. fees · cancel unfilled orders at tip",
         ]
+        if r.get("agreement") == "agree":
+            lines.append(
+                f"**Spread trend agrees** · raised from {units - nba_agree.EXTRA:g}u to {units:g}u"
+            )
         url = "https://polymarket.com/event/" + game["slug"]
     else:
         lines += [
@@ -198,6 +203,7 @@ class NBAAlerts:
         self.channel_id = channel_id
         self.prop_channel_id = prop_channel_id or channel_id
         self.card, self.injuries, self.norm, self.legacy = card, injuries, norm, legacy
+        self.partner = None  # the NBA spread tracker, set in main.py
         self.sent = None
         self.games = {}
         self.signals = {}
@@ -246,6 +252,24 @@ class NBAAlerts:
         self.save()
         log.info("NBA alert %s sent (%su)", key, r["units"])
 
+    async def ml_signal(self, g):
+        cutoff = g["start"] - ML_LEAD
+        # Only the book may change during the short retry window.
+        cache_key = (g["condition"], cutoff, g["fee"])
+        if cache_key not in self.signals:
+            self.signals[cache_key] = await self.call(
+                signal_from_trades, g, trade_history(g)
+            )
+        return self.signals[cache_key]
+
+    async def opinion(self, slug):
+        """The team the price move backs at T-20, or None. Raises if unreadable."""
+        g = self.games[slug]
+        if time.time() < g["start"] - ML_LEAD:
+            raise ValueError("Before the price-move check")
+        signal = await self.ml_signal(g)
+        return signal and signal["team"]
+
     async def scan_ml(self, bot, g, legacy):
         slug = g["slug"]
         key = "ml:" + slug
@@ -253,15 +277,28 @@ class NBAAlerts:
         if slug in legacy or key in self.sent or not 0 <= time.time() - cutoff <= GRACE:
             return
         try:
-            # Only the book may change during the short retry window.
-            cache_key = (g["condition"], cutoff, g["fee"])
-            if cache_key not in self.signals:
-                self.signals[cache_key] = await self.call(
-                    signal_from_trades, g, trade_history(g)
-                )
-            signal = self.signals[cache_key]
+            signal = await self.ml_signal(g)
             if signal:
-                alert = await self.call(moneyline, g, signal)
+                verdict = await nba_agree.compare(
+                    self.partner, slug, signal["team"], cutoff
+                )
+                alert = verdict and await self.call(moneyline, g, signal)
+                if not alert:
+                    return
+                if verdict == "conflict":
+                    self.sent[key] = nba_agree.skipped(
+                        dict(
+                            alert,
+                            start=g["start"],
+                            condition=g["condition"],
+                            slug=slug,
+                        )
+                    )
+                    self.save()
+                    return
+                alert["agreement"] = verdict
+                if verdict == "agree":
+                    alert["units"] += nba_agree.EXTRA
                 await self.publish(bot, g, key, alert, cutoff + GRACE)
         except Exception:
             log.exception("NBA moneyline scan failed for %s", slug)

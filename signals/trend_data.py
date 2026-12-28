@@ -7,6 +7,7 @@ import io
 import threading
 import time
 from collections import defaultdict
+from dataclasses import replace
 from functools import lru_cache
 from math import isfinite, nan
 from zoneinfo import ZoneInfo
@@ -118,8 +119,17 @@ def _nfl_form(code, home, history, stats, plays):
         defense += a
         faced += b
     count = len(history)
+    try:
+        prior_line = float(g.get("spread_line", ""))
+    except (TypeError, ValueError):
+        prior_line = nan
     return Form(
         home=home,
+        prev_handicap=(-prior_line if at_home else prior_line)
+        if isfinite(prior_line)
+        else nan,
+        prev_week=int(g["week"]) if g.get("week") else nan,
+        last4=sum(v > 0 for v in margins[-4:]) if count >= 4 else nan,
         avg_win=wins / count,
         avg_score=scored / count,
         allowed=allowed / count,
@@ -159,7 +169,25 @@ def nfl_match(start, codes):
             if g["gameday"] < day.isoformat()
             and code in (g["home_team"], g["away_team"])
         ]
-        forms.append(_nfl_form(code, code == game["home_team"], prior, stats, plays))
+        home = code == game["home_team"]
+        qb = game.get("home_qb_name" if home else "away_qb_name")
+        forms.append(
+            replace(
+                _nfl_form(code, home, prior, stats, plays),
+                regular=game.get("game_type") == "REG",
+                postseason=game.get("game_type") in ("WC", "DIV", "CON", "SB"),
+                road_after_road_monday=bool(prior)
+                and not home
+                and game.get("location") == "Home"
+                and prior[-1].get("away_team") == code
+                and prior[-1].get("location") == "Home"
+                and prior[-1].get("weekday") == "Monday",
+                listed_prescott=code == "DAL" and qb == "Dak Prescott",
+                rest=(day - dt.date.fromisoformat(prior[-1]["gameday"])).days
+                if prior
+                else nan,
+            )
+        )
     return forms, int(game["week"]), bool(int(game["div_game"]))
 
 

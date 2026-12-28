@@ -1,4 +1,4 @@
-﻿"""Frozen paper rules selected before the 2025 sportsbook test seasons."""
+﻿"""Original paper rules and additions from the Dec 2026 review."""
 
 from dataclasses import dataclass
 from math import nan
@@ -21,6 +21,41 @@ class Form:
     last2: float = nan
     last4: float = nan
     rest: float = nan
+    regular: bool = False
+    postseason: bool = False
+    road_after_road_monday: bool = False
+    listed_prescott: bool = False
+    prev_handicap: float = nan
+    prev_week: float = nan
+
+
+def nfl_review_votes(team, opp, week, division, spread=None, opp_dog=False):
+    """December paper additions. Spread here is signed for the evaluated team."""
+    regular = team.regular and opp.regular
+    eligible = regular or (team.postseason and opp.postseason)
+    if spread is None:
+        return {
+            "Above .600 vs less rest and at most one win in four": regular
+            and team.avg_win > 0.60
+            and opp.last4 <= 1
+            and opp.rest < team.rest,
+            "Home vs road dog on short rest after a road Monday": eligible
+            and team.home
+            and opp_dog
+            and opp.road_after_road_monday
+            and 0 < opp.rest < 7,
+        }
+    return {
+        "Winning nondivision dog vs Dallas with Prescott listed": eligible
+        and spread > 0
+        and not division
+        and team.avg_win > 0.5
+        and opp.listed_prescott,
+        "Last week lost by 17+ as more than a 3-point favorite": regular
+        and team.prev_week == week - 1
+        and team.prev_margin <= -17
+        and team.prev_handicap < -3,
+    }
 
 
 def nfl_votes(team, opp, week, division, dog, spread=None):
@@ -106,6 +141,14 @@ def nfl_votes(team, opp, week, division, dog, spread=None):
 def nfl_pick(forms, week, division, dogs, spread=None):
     votes = [
         nfl_votes(forms[i], forms[1 - i], week, division, dogs[i], spread)
+        | nfl_review_votes(
+            forms[i],
+            forms[1 - i],
+            week,
+            division,
+            None if spread is None else spread * (1 - 2 * i),
+            dogs[1 - i],
+        )
         for i in (0, 1)
     ]
     if votes[0].keys() != votes[1].keys():

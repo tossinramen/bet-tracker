@@ -159,7 +159,7 @@ class Delivery(unittest.IsolatedAsyncioTestCase):
             svc = nba_signals.NBAAlerts(tmp, 42, None, None, None, None)
             svc.sent = {}
             for key, units in [("ML", 2), ("PROP", 0.25), ("PASS", 0)]:
-                await svc.publish(bot, GAME, key, dict(units=units), GAME["start"])
+                await svc.publish(bot, GAME, key, dict(kind=key, units=units), GAME["start"])
                 kwargs = channel.send.await_args.kwargs
                 if units:
                     self.assert_ping(kwargs)

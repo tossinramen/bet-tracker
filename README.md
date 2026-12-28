@@ -73,7 +73,7 @@ Set `NFL_PAPER_CHANNEL_ID` to a Discord channel ID in `.env` and restart the bot
 
 Set `NCAAB_PAPER_CHANNEL_ID` to enable men's college basketball alerts. The bot checks once at 60 minutes before tip for moves of at least 3¢ in the same direction on Polymarket and Kalshi, with less than 60% of Polymarket buy dollars on the rising team. It retries the live ask for up to three minutes, caps the price at 1¢ above the signal, and tracks 2 simulated units per qualifying game in `data/ncaab_alerts.json`. There is no 20-minute fallback. See the [research and execution limits](scripts/college_mma.md).
 
-Set `BET_SIGNAL_MENTION_USER_ID` to one Discord user ID to ping that user on every new positive-unit strategy pick in the NBA, NHL, NFL and NCAAB alert channels. This includes NBA props. Passes and grading replies stay silent. Leave it unset to disable mentions.
+Set `BET_SIGNAL_MENTION_USER_ID` to one Discord user ID to ping that user on every new positive-unit strategy pick in the NBA, NHL, NFL and NCAAB alert channels. This includes NBA props, which post in their own channel. Passes and grading replies stay silent. Leave it unset to disable mentions.
 
 For NFL games the bot checks Polymarket moneylines an hour before kickoff. The [original signal](scripts/nfl_research.md) has first priority. If it passes and a valid snapshot exists, nine historical rules vote on a 1u paper pick. Ties pass. A qualifying original signal retains its quote window even if its ask is too high. The bot posts at most one NFL moneyline pick per game and grades at the saved ask in `data/nfl_alerts.json`. Replies include the combined record and a trend-only breakdown.
 
@@ -82,12 +82,14 @@ The NFL and NHL trend trackers check at T−60 and NBA checks at T−20. They us
 | Paper tracker | Channel override | Default | Ledger |
 |---|---|---|---|
 | NFL spread, ten-rule vote | `NFL_ATS_CHANNEL_ID` | NFL paper channel | `data/nfl_ats_alerts.json` |
-| NHL home moneyline, two road-team fades | `NHL_TREND_CHANNEL_ID` | Existing NBA/NHL signal channel | `data/nhl_trend_alerts.json` |
-| NBA spread, ten paper rules | `NBA_ATS_CHANNEL_ID` | Existing NBA/NHL signal channel | `data/nba_ats_alerts.json` |
+| NHL home moneyline, two road-team fades | `NHL_TREND_CHANNEL_ID` | NHL picks channel | `data/nhl_trend_alerts.json` |
+| NBA spread, ten paper rules | `NBA_ATS_CHANNEL_ID` | NBA picks channel | `data/nba_ats_alerts.json` |
 
 The [NBA spread tracker](scripts/trends/NBA_SPREADS.md) evaluates ten regular-season rules at T−20, including the original lower-points-allowed rule. It skips the NBA Cup championship. Each rule gets one vote and abstains if it matches both sides. The side with more votes gets one 1u paper pick and ties pass. The saved quote lists supporting and opposing rule IDs. Team turnovers come from the file our NBA model publishes with each update. Until a game is in it, only the three rules that need turnovers sit out. Results and past spreads come from `data/nba_results.json`, which the bot extends by itself from Polymarket. A missing prior score makes both teams pass, and a missing past spread disables only the rules that need it. Live quotes can differ from the archived closing prices. NBA moneylines and props remain independent.
 
 The NHL tracker backs the home team when the visitor won exactly one of its last four and the home team averages at least four goals, or when the visitor is an underdog on consecutive days. Both rules together still risk 1u. These cards are independent of the existing exchange alerts, so the same game can appear in both and picks can differ. The bot uses nflverse schedules, weekly stats and play-by-play plus official NHL regular-season schedules. Missing inputs can cause a pass. Exchange lines at T−60 may differ from historical closing lines.
+
+At 4 AM ET the bot posts a record card with the previous day and the running total by sport, read from the ledgers by `signals/daily_record.py`. Channel IDs for NBA, NBA props, NHL and the record card are constants in `main.py`.
 
 Deploy `main.py` and the entire `signals/` folder together and restart the service. The live bot needs no new dependencies. It needs one data file, `data/nba_results.json`, built once per season on a PC and uploaded to the server's `data/` folder. Do not upload the rest of `data/`, which would overwrite live bets. Do not upload the file again mid-season unless the server copy is lost, because the server copy keeps growing.
 

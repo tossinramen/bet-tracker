@@ -38,6 +38,7 @@ from signals.nfl_signals import NFLAlerts
 from signals.nhl_signals import NHLAlerts
 from signals.book_trends import BookTrends
 from signals.injuries import fetch as fetch_prop_injuries
+from signals import daily_record
 
 load_dotenv()
 
@@ -216,6 +217,10 @@ TRANSLATOR_AVATAR_PATHS = (
     os.path.join(_BOT_DIR, "cats.jpg"),
 )
 
+PICKS_GUILD_ID = 1584884015004131411
+PICKS_AVATAR_PATHS = (os.path.join(_BOT_DIR, "assets", "picks.jpg"),)
+PICKS_BANNER_PATH = os.path.join(_BOT_DIR, "assets", "black_banner.png")
+
 
 SUNSHINE_PASSCODE: str = os.getenv("SUNSHINE_PASSCODE", "").strip()
 SUNSHINE_CHANNEL_ID = 1572521736568569968
@@ -274,10 +279,15 @@ NBA_FLOW_RLM_MOVE = 0.05
 NBA_FLOW_RLM_MIN_BUYS = 2000
 NBA_FLOW_BIG_BET = 1000
 BET_SIGNAL_CHANNEL_ID = 1585281249038045327
+NHL_PICKS_CHANNEL_ID = 1587172665460920350
+NBA_PICKS_CHANNEL_ID = 1587173510642663564
+NBA_PROPS_CHANNEL_ID = 1587174245358764093
+DAILY_RECORD_CHANNEL_ID = 1587174563811430461
+DAILY_RECORD_TIME = datetime.time(4, 0, tzinfo=NBA_TZ)
 NFL_PAPER_CHANNEL_ID = int(os.getenv("NFL_PAPER_CHANNEL_ID") or 0)
 NFL_ATS_CHANNEL_ID = int(os.getenv("NFL_ATS_CHANNEL_ID") or NFL_PAPER_CHANNEL_ID)
-NHL_TREND_CHANNEL_ID = int(os.getenv("NHL_TREND_CHANNEL_ID") or BET_SIGNAL_CHANNEL_ID)
-NBA_ATS_CHANNEL_ID = int(os.getenv("NBA_ATS_CHANNEL_ID") or BET_SIGNAL_CHANNEL_ID)
+NHL_TREND_CHANNEL_ID = int(os.getenv("NHL_TREND_CHANNEL_ID") or NHL_PICKS_CHANNEL_ID)
+NBA_ATS_CHANNEL_ID = int(os.getenv("NBA_ATS_CHANNEL_ID") or NBA_PICKS_CHANNEL_ID)
 NCAAB_PAPER_CHANNEL_ID = int(os.getenv("NCAAB_PAPER_CHANNEL_ID") or 0)
 BET_SIGNAL_FILE = os.path.join(DATA_DIR, "bet_signals.json")
 BET_SIGNAL_GRADE_HOURS = 4
@@ -2354,6 +2364,7 @@ class MyBot(commands.Bot):
         if book_trends and not book_trend_loop.is_running(): book_trend_loop.start()
         if NCAAB_PAPER_CHANNEL_ID and not ncaab_alert_loop.is_running(): ncaab_alert_loop.start()
         if not nba_top20_loop.is_running(): nba_top20_loop.start()
+        if not daily_record_loop.is_running(): daily_record_loop.start()
 
         seed_wallets = list(TRACKED_WALLETS) + GODMODE_WALLETS + [HADES_WALLET, PEDRO_WALLET]
         for wallet in seed_wallets:
@@ -3583,15 +3594,17 @@ async def apply_veritas_branding(client: commands.Bot) -> None:
     """Per-server names and avatars: Veritas, and the translator server."""
     await apply_guild_branding(client, VERITAS_GUILD_ID, VERITAS_NAME, VERITAS_AVATAR_PATHS)
     await apply_guild_branding(client, TRANSLATOR_BRAND_GUILD_ID, TRANSLATOR_BRAND_NAME, TRANSLATOR_AVATAR_PATHS)
+    await apply_guild_branding(client, PICKS_GUILD_ID, None, PICKS_AVATAR_PATHS, PICKS_BANNER_PATH)
 
 
-async def apply_guild_branding(client: commands.Bot, guild_id: int, name: str, avatar_paths: tuple[str, ...]) -> None:
-    """Rename the bot and swap its avatar in one server only. Other servers keep the defaults."""
+async def apply_guild_branding(client: commands.Bot, guild_id: int, name: str | None, avatar_paths: tuple[str, ...],
+                               banner_path: str | None = None) -> None:
+    """Set the bot's name, avatar and banner in one server only. A None name or banner is left alone."""
     guild = client.get_guild(guild_id)
     if guild is None or guild.me is None:
         return
 
-    if guild.me.nick != name:
+    if name is not None and guild.me.nick != name:
         try:
             await guild.me.edit(nick=name)
             log.info("Set nickname to %s in %s", name, guild.name)
@@ -3605,16 +3618,21 @@ async def apply_guild_branding(client: commands.Bot, guild_id: int, name: str, a
     with open(avatar_path, "rb") as f:
         avatar_data = f.read()
 
-    digest = hashlib.sha256(avatar_data).hexdigest()
+    images = {"avatar": avatar_data}
+    if banner_path:
+        with open(banner_path, "rb") as f:
+            images["banner"] = f.read()
+
+    digest = hashlib.sha256(b"".join(images.values())).hexdigest()
     data = get_data()
     branding = data.setdefault("__branding__", {})
     if branding.get(str(guild_id)) == digest:
         return
     try:
-        await guild.me.edit(avatar=avatar_data)
+        await guild.me.edit(**images)
         branding[str(guild_id)] = digest
         save_data(data)
-        log.info("Updated avatar in %s", guild.name)
+        log.info("Updated %s in %s", " and ".join(images), guild.name)
     except Exception as exc:
         log.error("Failed to set avatar in %s: %s", guild.name, exc)
 
@@ -7321,7 +7339,7 @@ async def grade_bet_signals() -> None:
             log.warning("Bet signals: couldn't post the result for %s: %s", r["slug"], exc)
 
 
-nhl_alerts = NHLAlerts(DATA_DIR, BET_SIGNAL_CHANNEL_ID, _kalshi_events,
+nhl_alerts = NHLAlerts(DATA_DIR, NHL_PICKS_CHANNEL_ID, _kalshi_events,
                        KALSHI_CODE_ALIASES, _load_bet_signals)
 
 
@@ -7371,8 +7389,19 @@ async def ncaab_alert_loop() -> None:
         log.exception("NCAAB paper alert pass failed")
 
 
-nba_alerts = NBAAlerts(DATA_DIR, BET_SIGNAL_CHANNEL_ID, fetch_nba_top20_log,
-                       fetch_prop_injuries, _nba_norm, _load_bet_signals)
+nba_alerts = NBAAlerts(DATA_DIR, NBA_PICKS_CHANNEL_ID, fetch_nba_top20_log,
+                       fetch_prop_injuries, _nba_norm, _load_bet_signals, NBA_PROPS_CHANNEL_ID)
+
+
+@tasks.loop(time=DAILY_RECORD_TIME)
+async def daily_record_loop() -> None:
+    """4 AM ET: yesterday's record and the all-time record, by sport."""
+    try:
+        day = datetime.datetime.now(NBA_TZ).date() - datetime.timedelta(days=1)
+        channel = bot.get_channel(DAILY_RECORD_CHANNEL_ID) or await bot.fetch_channel(DAILY_RECORD_CHANNEL_ID)
+        await channel.send(embed=daily_record.embed(daily_record.load(DATA_DIR), day))
+    except Exception:
+        log.exception("Daily record failed")
 
 
 @tasks.loop(seconds=45)

@@ -191,9 +191,12 @@ def embed(game, r):
 
 
 class NBAAlerts:
-    def __init__(self, data_dir, channel_id, card, injuries, norm, legacy):
+    def __init__(
+        self, data_dir, channel_id, card, injuries, norm, legacy, prop_channel_id=None
+    ):
         self.file = Path(data_dir) / "nba_alerts.json"
         self.channel_id = channel_id
+        self.prop_channel_id = prop_channel_id or channel_id
         self.card, self.injuries, self.norm, self.legacy = card, injuries, norm, legacy
         self.sent = None
         self.games = {}
@@ -214,9 +217,8 @@ class NBAAlerts:
     async def publish(self, bot, g, key, r, deadline):
         if not r or key in self.sent:
             return
-        channel = bot.get_channel(self.channel_id) or await bot.fetch_channel(
-            self.channel_id
-        )
+        channel_id = self.prop_channel_id if r["kind"] == "PROP" else self.channel_id
+        channel = bot.get_channel(channel_id) or await bot.fetch_channel(channel_id)
         if time.time() > deadline or time.time() >= g["start"]:
             return
         message = embed(g, r)
@@ -227,6 +229,7 @@ class NBAAlerts:
             "condition": g["condition"],
             "slug": g["slug"],
             "posted": int(time.time()),
+            "channel_id": channel_id,
             "status": "sending",
         }
         self.save()
@@ -326,8 +329,9 @@ class NBAAlerts:
                     )
                     r.update(status="graded", profit=net)
                     self.save()
-                channel = bot.get_channel(self.channel_id) or await bot.fetch_channel(
-                    self.channel_id
+                channel_id = r.get("channel_id", self.channel_id)
+                channel = bot.get_channel(channel_id) or await bot.fetch_channel(
+                    channel_id
                 )
                 msg = channel.get_partial_message(r["message_id"])
                 total = sum(

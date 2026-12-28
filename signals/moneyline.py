@@ -201,7 +201,9 @@ class MoneylineAlerts:
                 return
             message = self.embed(row)
             # Reserve before sending so an ambiguous timeout cannot create a second pick.
-            row.update(status="sending", posted=int(time.time()))
+            row.update(
+                status="sending", posted=int(time.time()), channel_id=self.channel_id
+            )
             self.sent[slug] = row
             self.save()
             try:
@@ -242,8 +244,10 @@ class MoneylineAlerts:
                     outcome, net = result
                     row.update(result=outcome, profit=net, status="graded")
                     self.save()
-                channel = bot.get_channel(self.channel_id) or await bot.fetch_channel(
-                    self.channel_id
+                # Reply where the pick was posted, even if the sport has moved channels since.
+                channel_id = row.get("channel_id", self.channel_id)
+                channel = bot.get_channel(channel_id) or await bot.fetch_channel(
+                    channel_id
                 )
                 msg = channel.get_partial_message(row["message_id"])
                 try:

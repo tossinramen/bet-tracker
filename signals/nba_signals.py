@@ -24,7 +24,7 @@ PROP_SERIES = {
     "pts": "KXNBAPTS",
     "pra": "KXNBAPRA",
 }
-PROP_GAME_CAP = 1.0
+PROP_GAME_CAP = 4
 GRACE = 180
 
 
@@ -117,7 +117,7 @@ def prop_quote(p, markets, norm):
     if edge <= 1e-9:
         return None
     # Stronger tier limited to categories with broad enough matched history.
-    units = 0.5 if edge >= 0.05 - 1e-9 and p["cat"] in ("reb", "ast") else 0.25
+    units = 2 if edge >= 0.05 - 1e-9 and p["cat"] in ("reb", "ast") else 1
     stat = {"ast": "assists", "reb": "rebounds", "pra": "PTS+REB+AST", "pts": "points"}[
         p["cat"]
     ]

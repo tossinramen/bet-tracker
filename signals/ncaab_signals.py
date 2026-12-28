@@ -2,6 +2,8 @@
 
 import datetime as dt
 import re
+import threading
+import time
 import unicodedata
 from collections import Counter, defaultdict
 from zoneinfo import ZoneInfo
@@ -15,6 +17,25 @@ from .moneyline import MoneylineAlerts, cents, poly_quote
 ET = ZoneInfo("America/New_York")
 SERIES = "KXNCAAMBGAME"
 MINUTES = 60
+
+
+_LOCK = threading.Lock()
+_CACHE = [0, {}]
+
+
+def upcoming(age=240):
+    """Listed games for the next four days, shared by both college trackers."""
+    with _LOCK:
+        if time.time() - _CACHE[0] >= age:
+            now = dt.datetime.now(dt.timezone.utc)
+            games = schedule(
+                "cbb",
+                tag_slug="ncaa-basketball",
+                end_date_min=now.isoformat(),
+                end_date_max=(now + dt.timedelta(days=4)).isoformat(),
+            )
+            _CACHE[:] = time.time(), games
+        return _CACHE[1]
 
 
 def school_key(name):
@@ -113,11 +134,5 @@ class NCAABAlerts(MoneylineAlerts):
         self.kalshi_events = kalshi_events
 
     def games_for_alerts(self):
-        now = dt.datetime.now(dt.timezone.utc)
-        games = schedule(
-            "cbb",
-            tag_slug="ncaa-basketball",
-            end_date_min=now.isoformat(),
-            end_date_max=(now + dt.timedelta(days=4)).isoformat(),
-        )
+        games = upcoming()
         return match_games(games, self.kalshi_events(SERIES)) if games else {}

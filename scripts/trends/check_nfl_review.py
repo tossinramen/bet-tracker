@@ -15,46 +15,22 @@ from .situations import football, other
 def verify():
     d = nfl()
     d["regular"] = d.game_type.eq("REG")
-    d["postseason"] = d.game_type.isin(["WC", "DIV", "CON", "SB"])
-    d["road_after_road_monday"] = (
-        d.home.eq(0)
-        & d.prev_home.eq(0)
-        & d.prev_weekday.eq("Monday")
-        & d.location.eq("Home")
-        & d.prev_location.eq("Home")
-    )
-    d["listed_prescott"] = d.team.eq("DAL") & d.qb.eq("Dak Prescott")
     expected = [m for k, _, _, m in football(d) if k == "Claim"]
-    dak = next(
-        mask
-        for _, name, _, mask in football(d)
-        if name == "Dak vs winning nondivision incl playoffs"
-    )
-    road = (
-        (d.season >= 2011) & d.road_after_road_monday & (d.rest < 7) & (d.handicap > 0)
-    )
-    targets = [
-        other(dak & (d.handicap < 0)),
-        expected[3],
-        other(expected[2]),
-        other(road),
-    ]
+    targets = [expected[3], other(expected[2])]
     actual = []
     for rows, forms in pairs(d):
         for i in (0, 1):
             a, b = forms[i], forms[1 - i]
             game = rows[i]
-            line = nfl_review_votes(a, b, game.week, game.div_game, game.handicap)
-            money = nfl_review_votes(
-                a, b, game.week, game.div_game, opp_dog=rows[1 - i].handicap > 0
-            )
+            line = nfl_review_votes(a, b, game.week, game.handicap)
+            money = nfl_review_votes(a, b, game.week)
             actual.append([*line.values(), *money.values()])
     observed = np.array(actual, dtype=bool)
-    for j, first in enumerate([2016, 2009, 2022, 2011]):
+    for j, first in enumerate([2009, 2022]):
         np.testing.assert_array_equal(observed[:, j] & (d.season >= first), targets[j])
     games = []
     for label, mask, market in zip(
-        ["Prescott", "Rebound", "Rest", "Monday"], targets, ["ats", "ats", "ml", "ml"]
+        ["Rebound", "Rest"], targets, ["ats", "ml"]
     ):
         t = picks(d, market, mask)
         t["strategy"] = label
@@ -66,7 +42,7 @@ def verify():
     print("Verified raw matches", [int(t.sum()) for t in targets])
     print(
         "Earlier rest-rule games",
-        metrics(picks(d, "ml", observed[:, 2] & (d.season < 2022))),
+        metrics(picks(d, "ml", observed[:, 1] & (d.season < 2022))),
     )
     full = d.set_index(["game_id", "team"])
     results = []
@@ -76,9 +52,6 @@ def verify():
         fresh = full.loc[old.set_index(["game_id", "team"]).index].reset_index()
         for col in (
             "regular",
-            "postseason",
-            "road_after_road_monday",
-            "listed_prescott",
             "prev_week",
             "prev_handicap",
             "last4",
@@ -95,7 +68,7 @@ def verify():
                 else [away.ml > home.ml, home.ml > away.ml]
             )
             for j, active in enumerate(
-                ([replace(f, regular=False, postseason=False) for f in forms], forms)
+                ([replace(f, regular=False) for f in forms], forms)
             ):
                 pick = nfl_pick(
                     active,

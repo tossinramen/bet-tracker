@@ -165,8 +165,9 @@ class Rules(unittest.TestCase):
         row = book.ticket(g, forms, board)
         self.assertEqual(
             (row["team"], row["label"], row["units"], len(row["reasons"])),
-            ("Panthers", "Panthers ML", 1, 2),
+            ("Panthers", "Panthers ML", 1, 3),
         )
+        self.assertTrue(any("3.5+" in s for s in row["reasons"]))
         self.assertIsNone(
             book.ticket(
                 g,

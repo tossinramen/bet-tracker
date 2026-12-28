@@ -11,7 +11,7 @@ from .markets import listed
 from .moneyline import MoneylineAlerts, cents, grade_result
 from .nba_results import NBAResults
 from .trend_data import eastern, nfl_match, nhl_match
-from .trend_rules import nfl_pick, nhl_reasons
+from .trend_rules import nfl_pick, nhl_pick
 
 log = logging.getLogger(__name__)
 NEED = {"nfl": ("ml", "spreads"), "nba": ("ml", "spreads"), "nhl": ("ml",)}
@@ -66,11 +66,10 @@ def ticket(g, context, board):
             total=total,
         )
     else:
-        # nhl_match only accepts listings in away, home order.
-        side, against = 1, 0
-        reasons = nhl_reasons(*context, dogs[0])
-        if not reasons:
+        pick = nhl_pick(context, ml)
+        if not pick:
             return None
+        side, reasons, against = pick
     kind = "moneyline" if g["league"] == "nhl" else "spread"
     handicap = 0 if kind == "moneyline" else spreads[side]
     label = g["teams"][side] + (" ML" if kind == "moneyline" else f" {handicap:+g}")
@@ -133,11 +132,7 @@ class BookTrends(MoneylineAlerts):
         return dict(row, **price, quoted=int(time.time()))
 
     def embed(self, row):
-        count = (
-            f" · votes {len(row['reasons'])}–{row['against']}"
-            if self.league in ("nfl", "nba")
-            else ""
-        )
+        count = f" · votes {len(row['reasons'])}–{row['against']}"
         url = (
             "https://polymarket.com/event/" + row["slug"]
             if row["venue"] == "Polymarket"

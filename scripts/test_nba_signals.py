@@ -101,10 +101,10 @@ class Decisions(unittest.TestCase):
 
     def test_exact_prop_and_fee_edge(self):
         r = n.prop_quote(PICK, [MARKET], str.lower)
-        self.assertEqual(r["units"], 0.5)
+        self.assertEqual(r["units"], 2)
         self.assertAlmostEqual(r["all_in"], 0.55 + 0.07 * 0.55 * 0.45)
         self.assertEqual(
-            n.prop_quote(dict(PICK, pb=0.57), [MARKET], str.lower)["units"], 0.25
+            n.prop_quote(dict(PICK, pb=0.57), [MARKET], str.lower)["units"], 1
         )
         self.assertIsNone(n.prop_quote(dict(PICK, pb=0.56), [MARKET], str.lower))
         for changes in [

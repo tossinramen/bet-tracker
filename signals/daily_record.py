@@ -18,6 +18,7 @@ LEDGERS = {
     "nhl_alerts.json": "NHL",
     "nhl_trend_alerts.json": "NHL",
     "ncaab_alerts.json": "NCAAB",
+    "ncaab_trend_alerts.json": "NCAAB",
 }
 
 

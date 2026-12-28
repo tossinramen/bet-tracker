@@ -48,7 +48,7 @@ def trend_signal(game, poly):
     codes = game["slug"].upper().split("-")[1:3]
     forms, week, division = nfl_match(game["start"], codes)
     prices = [round(poly[1], 6), round(1 - poly[1], 6)]
-    pick = nfl_pick(forms, week, division, [p < 0.5 for p in prices])
+    pick = nfl_pick(forms, week, division, [p < 0.5 for p in prices], prices=prices)
     if not pick:
         return None
     side, reasons, against = pick

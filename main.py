@@ -34,6 +34,7 @@ from matplotlib.ticker import FuncFormatter, MaxNLocator
 from translator.translator_bot import setup_translator
 from signals.nba_signals import NBAAlerts
 from signals.ncaab_signals import NCAABAlerts
+from signals.ncaab_trends import NCAABTrends
 from signals.nfl_signals import NFLAlerts
 from signals.nhl_signals import NHLAlerts
 from signals.book_trends import BookTrends
@@ -7379,6 +7380,7 @@ async def book_trend_loop() -> None:
 
 
 ncaab_alerts = NCAABAlerts(DATA_DIR, NCAAB_PAPER_CHANNEL_ID, _kalshi_events, _load_bet_signals)
+ncaab_trends = NCAABTrends(DATA_DIR, NCAAB_PAPER_CHANNEL_ID)
 
 
 @tasks.loop(seconds=45)
@@ -7387,6 +7389,10 @@ async def ncaab_alert_loop() -> None:
         await ncaab_alerts.tick(bot)
     except Exception:
         log.exception("NCAAB paper alert pass failed")
+    try:
+        await ncaab_trends.tick(bot)
+    except Exception:
+        log.exception("NCAAB trend alert pass failed")
 
 
 nba_alerts = NBAAlerts(DATA_DIR, NBA_PICKS_CHANNEL_ID, fetch_nba_top20_log,

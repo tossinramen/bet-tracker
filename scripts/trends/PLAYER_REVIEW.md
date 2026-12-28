@@ -19,7 +19,17 @@ The Monday rule is particularly sensitive to favorite status. On the same road M
 
 Two claims remain outside the vote. For NFL opponents that scored 28+ in their last game, using pass EPA allowed ≤−0.10 produced 60–52–2 before conflicting selections. Defining elite at −0.05 versus −0.15 moved the bet's profit from −2.79u to +8.43u. For NHL offense, 3.5+ goals per game after five games gave 54–49 before conflicts this season. The original defensive and offensive thresholds are unknown. Neither 26–7–2 nor 34–7 was verified.
 
+## Removed from the tracker, December 28
+
+The Prescott, road Monday, Josh Allen and Linus Ullmark rules described below are no longer in the bot. The first two were fitted to match quoted records, and the players were chosen after seeing their later results. The rest disadvantage, favorite rebound, QB sacks, two-win and three NHL rest rules remain.
+
 ## Local paper tracker
+
+**Follow-up implementation.** The paper tracker also uses the four player rules in the table below and the [three NHL rules against opponents playing on consecutive days](SITUATIONS.md). The replay figures in this section cover the initial four NFL rules only. The updated vote keeps a single selection per market and skips ties. NFL price moves retain priority. NHL trend cards can now select either team.
+
+The new rules use at least four prior regular-season games for each team. New moneyline votes require a signal price of at least 25¢. NFL player votes use the scheduled starter's ID, previous game sacks and QB EPA over his last four starts with at least 80 dropbacks. Earlier starts can come from a previous team or season. A missing starter or incomplete history disables the affected vote. The NHL goalie rule needs Linus Ullmark marked confirmed for the exact team, date and matchup on [RotoWire](https://www.rotowire.com/hockey/nhl-lineups.php) when checked. Late changes can cause differences from historical starters.
+
+Run `python -m scripts.trends.check_player_signals` with the research archives to verify the seven standalone selection sets against their 520 historical rule matches, including overlap. This check uses historical starters and prices. It cannot establish what was available before each game.
 
 The four additions participate in the existing majority vote, one vote per rule with ties skipped. The spread is signed from the evaluated side. The tracker uses its current exchange spread for the Prescott favorite test, the exchange moneyline for Monday underdog status and the prior game's sportsbook spread for rebound eligibility. The moneyline price-move signal still has priority. No server deployment or order placement occurred.
 

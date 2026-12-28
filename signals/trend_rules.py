@@ -22,35 +22,41 @@ class Form:
     last4: float = nan
     rest: float = nan
     regular: bool = False
-    postseason: bool = False
-    road_after_road_monday: bool = False
-    listed_prescott: bool = False
     prev_handicap: float = nan
     prev_week: float = nan
+    games: int = 0
+    qb_sacks: float = nan
+    qb_epa4: float = nan
 
 
-def nfl_review_votes(team, opp, week, division, spread=None, opp_dog=False):
-    """December paper additions. Spread here is signed for the evaluated team."""
+def nfl_player_votes(team, opp, division, spread):
+    """Vote on the listed starter. Prior starts follow the player across teams."""
+    ready = team.regular and opp.regular and min(team.games, opp.games) >= 4
+    if spread is not None:
+        return {
+            "Listed QB took 4+ sacks last start vs winning nondivision team": ready
+            and not division
+            and opp.avg_win > 0.5
+            and team.qb_sacks >= 4,
+        }
+    return {
+        "Two wins vs listed QB with negative EPA over four starts": ready
+        and team.last2 == 2
+        and opp.qb_epa4 < 0,
+    }
+
+
+def nfl_review_votes(team, opp, week, spread=None):
+    """December paper additions, one moneyline rule and one spread rule."""
     regular = team.regular and opp.regular
-    eligible = regular or (team.postseason and opp.postseason)
     if spread is None:
         return {
             "Above .600 vs less rest and at most one win in four": regular
             and team.avg_win > 0.60
             and opp.last4 <= 1
             and opp.rest < team.rest,
-            "Home vs road dog on short rest after a road Monday": eligible
-            and team.home
-            and opp_dog
-            and opp.road_after_road_monday
-            and 0 < opp.rest < 7,
         }
     return {
-        "Winning nondivision dog vs Dallas with Prescott listed": eligible
-        and spread > 0
-        and not division
-        and team.avg_win > 0.5
-        and opp.listed_prescott,
         "Last week lost by 17+ as more than a 3-point favorite": regular
         and team.prev_week == week - 1
         and team.prev_margin <= -17
@@ -138,21 +144,35 @@ def nfl_votes(team, opp, week, division, dog, spread=None):
     }
 
 
-def nfl_pick(forms, week, division, dogs, spread=None):
+def nfl_pick(forms, week, division, dogs, spread=None, *, prices=(nan, nan)):
+    player = [
+        nfl_player_votes(forms[i], forms[1 - i], division, spread) for i in (0, 1)
+    ]
+    if spread is None:
+        player = priced_votes(player, prices)
     votes = [
         nfl_votes(forms[i], forms[1 - i], week, division, dogs[i], spread)
-        | nfl_review_votes(
-            forms[i],
-            forms[1 - i],
-            week,
-            division,
-            None if spread is None else spread * (1 - 2 * i),
-            dogs[1 - i],
-        )
+        | nfl_review_votes(forms[i], forms[1 - i], week, spread)
+        | player[i]
         for i in (0, 1)
     ]
+    return majority(votes)
+
+
+def priced_votes(votes, prices):
+    """Remove both-side matches before applying the new rules' 4.0 odds cap."""
+    return [
+        {
+            key: value and not votes[1 - i][key] and 0.25 <= prices[i] < 1
+            for key, value in votes[i].items()
+        }
+        for i in (0, 1)
+    ]
+
+
+def majority(votes):
     if votes[0].keys() != votes[1].keys():
-        raise ValueError("Inconsistent NFL rules")
+        raise ValueError("Inconsistent trend rules")
     # A rule matching both sides abstains. A tied vote is a pass.
     reasons = [
         [k for k, v in votes[i].items() if v and not votes[1 - i][k]] for i in (0, 1)
@@ -170,6 +190,35 @@ def nhl_reasons(away, home, away_dog):
     if away.rest == 1 and away_dog:
         reasons.append("Road underdog on consecutive days")
     return reasons
+
+
+def nhl_votes(team, opp, favorite):
+    ready = min(team.games, opp.games) >= 4
+    tired = ready and opp.rest == 1
+    return {
+        "Won 3+ of 4, scoring 3.5+ vs back-to-back opponent": tired
+        and team.last4 >= 3
+        and team.avg_score >= 3.5,
+        "Favorite won at most 1 of 4 vs back-to-back opponent": tired
+        and favorite
+        and team.last4 <= 1,
+        "Visitor won at most 1 of 4 vs back-to-back opponent": tired
+        and not team.home
+        and team.last4 <= 1,
+    }
+
+
+def nhl_pick(forms, prices):
+    away, home = forms
+    if away.home or not home.home:
+        raise ValueError("NHL venue mismatch")
+    votes = [
+        nhl_votes(forms[i], forms[1 - i], prices[i] > prices[1 - i]) for i in (0, 1)
+    ]
+    votes = priced_votes(votes, prices)
+    for reason in nhl_reasons(away, home, prices[0] < prices[1]):
+        votes[0][reason], votes[1][reason] = False, True
+    return majority(votes)
 
 
 def nba_pick(allowed, total, decimal_odds):

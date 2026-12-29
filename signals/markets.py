@@ -3,6 +3,7 @@
 import datetime as dt
 import json
 import re
+import threading
 import time
 
 import requests
@@ -13,8 +14,18 @@ TRADES = "https://data-api.polymarket.com/v2/trades"
 BOOK = "https://clob.polymarket.com/book"
 
 
+_local = threading.local()
+
+
+def session():
+    if not hasattr(_local, "session"):
+        _local.session = requests.Session()
+        _local.session.mount("https://", requests.adapters.HTTPAdapter(max_retries=1))
+    return _local.session
+
+
 def get(url, **params):
-    r = requests.get(url, params=params, timeout=12)
+    r = session().get(url, params=params, timeout=12)
     r.raise_for_status()
     return r.json()
 

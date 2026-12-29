@@ -27,6 +27,7 @@ PROP_SERIES = {
 }
 PROP_GAME_CAP = 4
 GRACE = 180
+CARD_SECONDS = 45
 
 
 def signal_from_trades(game, trades):
@@ -207,7 +208,8 @@ class NBAAlerts:
         self.sent = None
         self.games = {}
         self.signals = {}
-        self.refresh_at = self.grade_at = 0
+        self.refresh_at = self.grade_at = self.card_at = 0
+        self.picks = None
         self.lock = asyncio.Lock()
         self.limit = asyncio.Semaphore(5)
 
@@ -306,8 +308,10 @@ class NBAAlerts:
     async def scan_props(self, bot, due):
         if not due:
             return
-        card = await self.call(self.card)
-        pending = [(g, i, p) for g in due for i, p in card_candidates(g, card)]
+        if self.picks is None or time.time() - self.card_at >= CARD_SECONDS:
+            self.picks = await self.call(self.card)
+            self.card_at = time.time()
+        pending = [(g, i, p) for g in due for i, p in card_candidates(g, self.picks)]
         if not pending:
             return
         try:

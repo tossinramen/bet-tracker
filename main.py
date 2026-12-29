@@ -257,6 +257,7 @@ NBA_PREGAME_MINUTES = 60
 NBA_POSTED_FILE = os.path.join(DATA_DIR, "nba_injury_posts.json")
 NBA_SNAPSHOT_FILE = os.path.join(DATA_DIR, "nba_injury_snapshot.json")
 NBA_UPDATE_CHECK_MINUTES = 5
+ESPN_ENABLED = os.getenv("ESPN_ENABLED", "0").strip() == "1"
 ESPN_NBA_SCOREBOARD = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard"
 ESPN_NBA_INJURIES = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/injuries"
 # NBA Top 20 sims (lolmodel repo): posted an hour before the first tip, then kept current with injuries
@@ -2354,16 +2355,16 @@ class MyBot(commands.Bot):
         if not sunshine_result_loop.is_running(): sunshine_result_loop.start()
         if not join_role_expiry_loop.is_running(): join_role_expiry_loop.start()
         if not raid_calm_loop.is_running(): raid_calm_loop.start()
-        if not nba_daily_injury_loop.is_running(): nba_daily_injury_loop.start()
-        if not nba_pregame_injury_loop.is_running(): nba_pregame_injury_loop.start()
-        if not nba_injury_update_loop.is_running(): nba_injury_update_loop.start()
+        if ESPN_ENABLED and not nba_daily_injury_loop.is_running(): nba_daily_injury_loop.start()
+        if ESPN_ENABLED and not nba_pregame_injury_loop.is_running(): nba_pregame_injury_loop.start()
+        if ESPN_ENABLED and not nba_injury_update_loop.is_running(): nba_injury_update_loop.start()
         if not nba_flow_loop.is_running(): nba_flow_loop.start()
         if not nba_alert_loop.is_running(): nba_alert_loop.start()
         if not nhl_alert_loop.is_running(): nhl_alert_loop.start()
         if NFL_PAPER_CHANNEL_ID and not nfl_alert_loop.is_running(): nfl_alert_loop.start()
         if book_trends and not book_trend_loop.is_running(): book_trend_loop.start()
         if NCAAB_PAPER_CHANNEL_ID and not ncaab_alert_loop.is_running(): ncaab_alert_loop.start()
-        if not nba_top20_loop.is_running(): nba_top20_loop.start()
+        if ESPN_ENABLED and not nba_top20_loop.is_running(): nba_top20_loop.start()
         if not daily_record_loop.is_running(): daily_record_loop.start()
 
         seed_wallets = list(TRACKED_WALLETS) + GODMODE_WALLETS + [HADES_WALLET, PEDRO_WALLET]
@@ -6074,6 +6075,10 @@ async def nbainjury(interaction: discord.Interaction, report: Choice[str] = None
     await interaction.followup.send(f"✅ Posted in <#{NBA_INJURY_CHANNEL_ID}>.", ephemeral=True)
 
 
+if not ESPN_ENABLED:
+    bot.tree.remove_command("nbainjury", guild=discord.Object(NBA_FLOW_GUILD_ID))
+
+
 def _load_nba_snapshot() -> dict | None:
     try:
         with open(NBA_SNAPSHOT_FILE, "r", encoding="utf-8") as f:
@@ -7413,7 +7418,7 @@ async def daily_record_loop() -> None:
         log.exception("Daily record failed")
 
 
-@tasks.loop(seconds=45)
+@tasks.loop(seconds=10)
 async def nba_alert_loop() -> None:
     try:
         await nba_alerts.tick(bot)

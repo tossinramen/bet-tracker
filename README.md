@@ -57,6 +57,7 @@ On startup the bot syncs all slash commands to Discord automatically. To keep it
 
 ```
 main.py              the bot
+bet_store.py         loads and saves data/bets.json
 signals/             NBA, NHL, NFL and men's NCAAB alerts, market data and grading
 translator/          optional add-on module
 assets/              images (avatars, README screenshots)
@@ -95,7 +96,7 @@ The NHL tracker backs the home team when the visitor won exactly one of its last
 
 At 4 AM ET the bot posts a record card with the previous day and the running total by sport, read from the ledgers by `signals/daily_record.py`. NBA and NFL have separate ML and ATS lines. Channel IDs for NBA, NBA props, NHL and the record card are constants in `main.py`.
 
-Deploy `main.py` and the entire `signals/` folder together and restart the service. The live bot needs no new dependencies. It needs one data file, `data/nba_results.json`, built once per season on a PC and uploaded to the server's `data/` folder. Do not upload the rest of `data/`, which would overwrite live bets. Do not upload the file again mid-season unless the server copy is lost, because the server copy keeps growing.
+Deploy `main.py`, `bet_store.py` and the entire `signals/` folder together and restart the service. The live bot needs no new dependencies. It needs one data file, `data/nba_results.json`, built once per season on a PC and uploaded to the server's `data/` folder. Do not upload the rest of `data/`, which would overwrite live bets. Do not upload the file again mid-season unless the server copy is lost, because the server copy keeps growing.
 
 ```bash
 python -m scripts.trends.seed_nba_results <folder with the season's logs and lines> 2026-27
@@ -142,7 +143,7 @@ Odds are stored internally in decimal format. The display on bet slips shows bot
 
 ### Data Storage
 
-All bets are saved in `data/bets.json`. Each bet record contains:
+All bets are saved in `data/bets.json`. The bot keeps one copy in memory and saves by swapping in a complete new file. If the file is damaged, bet commands fail with an error instead of starting empty. Each bet record contains:
 
 ```
 bet_id        — unique 8-character ID

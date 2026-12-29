@@ -31,6 +31,7 @@ from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 from matplotlib.ticker import FuncFormatter, MaxNLocator
 
+from bet_store import BetStore
 from translator.translator_bot import setup_translator
 from signals.nba_signals import NBAAlerts
 from signals.ncaab_signals import NCAABAlerts
@@ -414,19 +415,17 @@ def format_odds(odds_input: float) -> str:
     return f"{decimal} ({sign}{int(odds_input)})"
 
 
+bet_store = BetStore(DATA_FILE)
+
+
 def get_data() -> dict:
-    if os.path.exists(DATA_FILE):
-        with open(DATA_FILE, "r", encoding="utf-8") as f:
-            try:
-                return json.load(f)
-            except json.JSONDecodeError:
-                return {}
-    return {}
+    """The one shared copy of bets.json. Call save_data after changing it."""
+    return bet_store.load()
 
 
 def save_data(data: dict) -> None:
-    with open(DATA_FILE, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=4, ensure_ascii=False)
+    bet_store.save(data)
+
 
 def get_guild_tz(guild_id: int | str) -> ZoneInfo:
     """Fetches the custom timezone for a guild, defaulting to EST."""
@@ -2533,7 +2532,7 @@ async def notify_tailers(
     units: float, display_odds: str, bet_id: str, private: bool = False,
 ) -> None:
     """DM everyone tailing this bettor a copy of the new slip."""
-    tailers = get_data().get("__tails__", {}).get(user_key, [])
+    tailers = list(get_data().get("__tails__", {}).get(user_key, []))
     dm_refs: list[list[int]] = []
     for entry in tailers:
         tailer_id = tail_entry_id(entry)
@@ -5003,7 +5002,7 @@ async def broadcast_pedro_to_channels(embed: discord.Embed, wallet: str):
         return
 
     data = get_data()
-    pedro_channels = data.get("__pedro_channels__", [])
+    pedro_channels = list(data.get("__pedro_channels__", []))
 
     for channel_id in pedro_channels:
         channel = bot.get_channel(int(channel_id))

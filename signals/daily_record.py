@@ -1,4 +1,4 @@
-"""Daily and all-time records by sport, read from the alert ledgers."""
+"""Daily and all-time records by sport and bet type, read from the alert ledgers."""
 
 import datetime as dt
 import json
@@ -9,12 +9,12 @@ import discord
 
 ET = ZoneInfo("America/New_York")
 SINCE = dt.date(2026, 12, 26)
-SPORTS = ("NBA", "NBA props", "NFL", "NHL", "NCAAB")
+SPORTS = ("NBA ML", "NBA ATS", "NBA props", "NFL ML", "NFL ATS", "NHL", "NCAAB")
 LEDGERS = {
-    "nba_alerts.json": "NBA",
-    "nba_ats_alerts.json": "NBA",
-    "nfl_alerts.json": "NFL",
-    "nfl_ats_alerts.json": "NFL",
+    "nba_alerts.json": "NBA ML",
+    "nba_ats_alerts.json": "NBA ATS",
+    "nfl_alerts.json": "NFL ML",
+    "nfl_ats_alerts.json": "NFL ATS",
     "nhl_alerts.json": "NHL",
     "nhl_trend_alerts.json": "NHL",
     "ncaab_alerts.json": "NCAAB",

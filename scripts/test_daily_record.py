@@ -34,22 +34,29 @@ class DailyRecord(unittest.TestCase):
                 row(27, 20, 0, status="pass", kind="ML"),
             ],
             "nba_ats_alerts.json": [row(26, 20, profit=-1)],
+            "nfl_alerts.json": [row(27, 13, 2, profit=-2)],
+            "nfl_ats_alerts.json": [row(27, 13, profit=0.9)],
             "ncaab_alerts.json": [row(28, 1, 2)],  # after midnight, unsettled
         })
         self.assertEqual(sorted(picks, key=str), sorted([
-            ("NBA", DAY, 1, 0.5), ("NBA props", DAY, 0.25, -0.25),
-            ("NBA", dt.date(2026, 12, 26), 1, -1), ("NCAAB", DAY, 2, None),
+            ("NBA ML", DAY, 1, 0.5), ("NBA props", DAY, 0.25, -0.25),
+            ("NBA ATS", dt.date(2026, 12, 26), 1, -1),
+            ("NFL ML", DAY, 2, -2), ("NFL ATS", DAY, 1, 0.9), ("NCAAB", DAY, 2, None),
         ], key=str))
         card = d.embed(picks + [("NHL", dt.date(2026, 12, 28), 1, 9)], DAY)
         today, total = (f.value for f in card.fields)
-        self.assertRegex(today, r"NBA +1-0 +\+0\.50u +\+50%")
-        self.assertRegex(total, r"NBA +1-1 +-0\.50u +-25%")
-        self.assertRegex(total, r"Total +1-2 +-0\.75u +-33%")
+        self.assertRegex(today, r"NBA ML +1-0 +\+0\.50u +\+50%")
+        self.assertRegex(today, r"NBA ATS +0-0")
+        self.assertRegex(total, r"NBA ML +1-0 +\+0\.50u +\+50%")
+        self.assertRegex(total, r"NBA ATS +0-1 +-1\.00u +-100%")
+        self.assertRegex(total, r"NFL ML +0-1 +-2\.00u +-100%")
+        self.assertRegex(total, r"NFL ATS +1-0 +\+0\.90u +\+90%")
+        self.assertRegex(total, r"Total +2-3 +-1\.85u +-35%")
         self.assertRegex(total, r"NHL +0-0")
         self.assertIn("1 pick not settled", card.footer.text)
 
     def test_void_is_not_a_result(self):
-        self.assertRegex(d.line("NFL", [("NFL", DAY, 1, 0.0)]), r"NFL +0-0")
+        self.assertRegex(d.line("NFL ML", [("NFL ML", DAY, 1, 0.0)]), r"NFL ML +0-0")
 
     def test_no_picks(self):
         self.assertIn("Total", d.embed([], DAY).fields[0].value)

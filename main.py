@@ -287,11 +287,11 @@ NBA_PICKS_CHANNEL_ID = 1587173510642663564
 NBA_PROPS_CHANNEL_ID = 1587174245358764093
 DAILY_RECORD_CHANNEL_ID = 1587174563811430461
 DAILY_RECORD_TIME = datetime.time(4, 0, tzinfo=NBA_TZ)
-NFL_PAPER_CHANNEL_ID = int(os.getenv("NFL_PAPER_CHANNEL_ID") or 0)
-NFL_ATS_CHANNEL_ID = int(os.getenv("NFL_ATS_CHANNEL_ID") or NFL_PAPER_CHANNEL_ID)
+NFL_PICKS_CHANNEL_ID = int(os.getenv("NFL_PICKS_CHANNEL_ID") or os.getenv("NFL_PAPER_CHANNEL_ID") or 0)
+NFL_ATS_CHANNEL_ID = int(os.getenv("NFL_ATS_CHANNEL_ID") or NFL_PICKS_CHANNEL_ID)
 NHL_TREND_CHANNEL_ID = int(os.getenv("NHL_TREND_CHANNEL_ID") or NHL_PICKS_CHANNEL_ID)
 NBA_ATS_CHANNEL_ID = int(os.getenv("NBA_ATS_CHANNEL_ID") or NBA_PICKS_CHANNEL_ID)
-NCAAB_PAPER_CHANNEL_ID = int(os.getenv("NCAAB_PAPER_CHANNEL_ID") or 0)
+NCAAB_PICKS_CHANNEL_ID = int(os.getenv("NCAAB_PICKS_CHANNEL_ID") or os.getenv("NCAAB_PAPER_CHANNEL_ID") or 0)
 BET_SIGNAL_FILE = os.path.join(DATA_DIR, "bet_signals.json")
 BET_SIGNAL_GRADE_HOURS = 4
 GAMMA_EVENTS_API = "https://gamma-api.polymarket.com/events"
@@ -2361,9 +2361,9 @@ class MyBot(commands.Bot):
         if not nba_flow_loop.is_running(): nba_flow_loop.start()
         if not nba_alert_loop.is_running(): nba_alert_loop.start()
         if not nhl_alert_loop.is_running(): nhl_alert_loop.start()
-        if NFL_PAPER_CHANNEL_ID and not nfl_alert_loop.is_running(): nfl_alert_loop.start()
+        if NFL_PICKS_CHANNEL_ID and not nfl_alert_loop.is_running(): nfl_alert_loop.start()
         if book_trends and not book_trend_loop.is_running(): book_trend_loop.start()
-        if NCAAB_PAPER_CHANNEL_ID and not ncaab_alert_loop.is_running(): ncaab_alert_loop.start()
+        if NCAAB_PICKS_CHANNEL_ID and not ncaab_alert_loop.is_running(): ncaab_alert_loop.start()
         if not nba_top20_loop.is_running(): nba_top20_loop.start()
         if not daily_record_loop.is_running(): daily_record_loop.start()
 
@@ -7359,7 +7359,7 @@ async def nhl_alert_loop() -> None:
         log.exception("NHL alert pass failed")
 
 
-nfl_alerts = NFLAlerts(DATA_DIR, NFL_PAPER_CHANNEL_ID, _load_bet_signals)
+nfl_alerts = NFLAlerts(DATA_DIR, NFL_PICKS_CHANNEL_ID, _load_bet_signals)
 
 
 @tasks.loop(seconds=45)
@@ -7367,7 +7367,7 @@ async def nfl_alert_loop() -> None:
     try:
         await nfl_alerts.tick(bot)
     except Exception:
-        log.exception("NFL paper alert pass failed")
+        log.exception("NFL alert pass failed")
 
 
 book_trends = [
@@ -7383,11 +7383,11 @@ async def book_trend_loop() -> None:
         try:
             await tracker.tick(bot)
         except Exception:
-            log.exception("%s paper alert pass failed", tracker.label)
+            log.exception("%s alert pass failed", tracker.label)
 
 
-ncaab_alerts = NCAABAlerts(DATA_DIR, NCAAB_PAPER_CHANNEL_ID, _kalshi_events, _load_bet_signals)
-ncaab_trends = NCAABTrends(DATA_DIR, NCAAB_PAPER_CHANNEL_ID)
+ncaab_alerts = NCAABAlerts(DATA_DIR, NCAAB_PICKS_CHANNEL_ID, _kalshi_events, _load_bet_signals)
+ncaab_trends = NCAABTrends(DATA_DIR, NCAAB_PICKS_CHANNEL_ID)
 
 
 @tasks.loop(seconds=45)
@@ -7395,7 +7395,7 @@ async def ncaab_alert_loop() -> None:
     try:
         await ncaab_alerts.tick(bot)
     except Exception:
-        log.exception("NCAAB paper alert pass failed")
+        log.exception("NCAAB alert pass failed")
     try:
         await ncaab_trends.tick(bot)
     except Exception:

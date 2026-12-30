@@ -1,4 +1,4 @@
-"""Offline NFL signal, Discord paper delivery and replay checks."""
+"""Offline NFL signal, Discord delivery and replay checks."""
 
 import json
 import tempfile
@@ -103,11 +103,11 @@ class Delivery(unittest.IsolatedAsyncioTestCase):
             await fresh.tick(bot)
             read.assert_called_once()
             channel.send.assert_awaited_once()
-            self.assertIn("NFL paper", channel.send.await_args.kwargs["embed"].title)
+            self.assertIn("NFL ·", channel.send.await_args.kwargs["embed"].title)
             clock.time.return_value = GAME["start"] + 15000
             await fresh.tick(bot)
             reply.assert_awaited_once()
-            self.assertIn("NFL paper ML", reply.await_args.args[0])
+            self.assertIn("NFL ML", reply.await_args.args[0])
             row = json.loads((Path(data) / "nfl_alerts.json").read_text())[GAME["slug"]]
             self.assertEqual(
                 (row["result"], row["profit"], row["ask"]), ("void", 0, 0.56)

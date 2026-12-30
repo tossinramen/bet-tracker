@@ -1,4 +1,4 @@
-﻿"""Offline checks for the December NFL paper updates and player screens."""
+﻿"""Offline checks for the December NFL updates and player screens."""
 
 from dataclasses import replace
 from unittest import TestCase

@@ -1,4 +1,4 @@
-"""Men's college basketball paper alerts using the early two-venue rule."""
+"""Men's college basketball alerts using the early two-venue rule."""
 
 import datetime as dt
 import re
@@ -106,7 +106,7 @@ def read_signal(game, minutes):
 
 def embed(row):
     return discord.Embed(
-        title=f"NCAAB paper · {row['team']} ML · {row['units']}u",
+        title=f"NCAAB · {row['team']} ML · {row['units']}u",
         url="https://polymarket.com/event/" + row["slug"],
         colour=0x526999,
         description=(
@@ -116,14 +116,14 @@ def embed(row):
             f"Kalshi {cents(row['kopening'])} → {cents(row['ksignal'])} · last trade {row['kage']}s before check\n"
             f"Buy dollars **{row['share']:.2%}** · ${row['dollars']:,.0f} of ${row['total']:,.0f}\n"
             f"Polymarket ask **{cents(row['ask'])}** · {row['ask_size']:,.2f} shares · cap {cents(row['limit'])}\n"
-            f"Simulated odds **{1/row['all_in']:.3f}×** after estimated fees"
+            f"Odds **{1/row['all_in']:.3f}×** after estimated fees"
         ),
-    ).set_footer(text="Experimental · Graded at the quoted ask · No orders placed")
+    ).set_footer(text="Graded at the quoted ask")
 
 
 class NCAABAlerts(MoneylineAlerts):
     sport = "ncaab"
-    label = "NCAAB paper"
+    label = "NCAAB"
     checks = (MINUTES,)
     read_signal = staticmethod(read_signal)
     quote = staticmethod(poly_quote)

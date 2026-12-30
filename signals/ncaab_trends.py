@@ -1,4 +1,4 @@
-"""Two men's college basketball moneyline trends on paper, checked 60 minutes before tip."""
+"""Two men's college basketball moneyline trends, checked 60 minutes before tip."""
 
 import csv
 import datetime as dt
@@ -177,7 +177,7 @@ class NCAABTrends(MoneylineAlerts):
 
     def embed(self, row):
         return discord.Embed(
-            title=f"NCAAB trend paper · {row['label']} · {row['units']}u",
+            title=f"NCAAB trend · {row['label']} · {row['units']}u",
             url="https://polymarket.com/event/" + row["slug"],
             colour=0x15806B,
             description=(
@@ -187,4 +187,4 @@ class NCAABTrends(MoneylineAlerts):
                 f"**{1/row['all_in']:.3f}×** after fees · win +{row['units']*(1/row['all_in']-1):.2f}u"
                 f" · loss −{row['units']}u"
             ),
-        ).set_footer(text="Paper pick · No orders placed")
+        ).set_footer(text="Graded at the quoted ask")

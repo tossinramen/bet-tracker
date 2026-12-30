@@ -1,4 +1,4 @@
-"""Paper trend cards for spreads and NHL moneylines, priced and graded on Polymarket or Kalshi."""
+"""Trend cards for spreads and NHL moneylines, priced and graded on Polymarket or Kalshi."""
 
 import asyncio
 import logging
@@ -167,7 +167,7 @@ class BookTrends(MoneylineAlerts):
             + row["ticker"].split("-")[0].lower()
         )
         return discord.Embed(
-            title=f"{self.label} paper · {row['label']} · 1u",
+            title=f"{self.label} · {row['label']} · 1u",
             url=url,
             colour=0x526999 if self.league == "nfl" else 0x15806B,
             description=f"vs {row['other']} · <t:{row['start']}:F>\n"
@@ -175,7 +175,7 @@ class BookTrends(MoneylineAlerts):
             + "\n".join("• " + s for s in row["reasons"])
             + ("\n**Price move agrees**" if row.get("agreement") == "agree" else "")
             + f"\n**{1/row['all_in']:.3f}×** after fees · win +{1/row['all_in']-1:.2f}u · loss −1u",
-        ).set_footer(text="Paper pick · No orders placed")
+        ).set_footer(text="Graded at the quoted ask")
 
     def settlement(self, row):
         price = exchange.settlement(row)
@@ -186,5 +186,5 @@ class BookTrends(MoneylineAlerts):
         wins = sum(r["result"] == "won" for r in done)
         return (
             f"**{row['label']}** {row['result']} · {row['profit']:+.2f}u at {cents(row['ask'])}\n"
-            f"{self.label} paper **{wins}–{len(done)-wins}** · **{sum(r['profit'] for r in done):+.2f}u** after fees"
+            f"{self.label} **{wins}–{len(done)-wins}** · **{sum(r['profit'] for r in done):+.2f}u** after fees"
         )

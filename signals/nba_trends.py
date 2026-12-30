@@ -1,4 +1,4 @@
-﻿"""Fixed NBA spread paper rules. Histories are ordered from oldest to newest."""
+﻿"""Fixed NBA spread rules. Histories are ordered from oldest to newest."""
 
 from dataclasses import dataclass
 from datetime import date

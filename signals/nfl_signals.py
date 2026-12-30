@@ -1,4 +1,4 @@
-"""Experimental NFL paper alerts. Entries are simulated at the displayed ask."""
+"""NFL moneyline alerts. Picks are graded at the displayed ask."""
 
 import discord
 
@@ -91,7 +91,7 @@ def read_signal(game, minutes):
 def embed(row):
     if row["rule"] == TREND_RULE:
         return discord.Embed(
-            title=f"NFL paper · Trend · {row['team']} ML · 1u",
+            title=f"NFL · Trend · {row['team']} ML · 1u",
             url="https://polymarket.com/event/" + row["slug"],
             colour=0x526999,
             description=(
@@ -101,9 +101,9 @@ def embed(row):
                 + f"\nPolymarket ask **{cents(row['ask'])}** · cap {cents(row['limit'])}"
                 + f" · **{1/row['all_in']:.3f}×** after fees"
             ),
-        ).set_footer(text="Experimental · Original signal passed · No orders placed")
+        ).set_footer(text="Original signal passed · Graded at the quoted ask")
     return discord.Embed(
-        title=f"NFL paper · {row['team']} ML · {row['units']}u",
+        title=f"NFL · {row['team']} ML · {row['units']}u",
         url="https://polymarket.com/event/" + row["slug"],
         colour=0x526999,
         description=(
@@ -111,14 +111,14 @@ def embed(row):
             f"**{row['minutes']} min before kickoff** · {cents(row['op'])} → {cents(row['signal'])}\n"
             f"Buy dollars **{row['share']:.2%}** · ${row['side_buys']:,.0f} of ${row['total_buys']:,.0f}\n"
             f"Polymarket ask **{cents(row['ask'])}** · cap {cents(row['limit'])}\n"
-            f"Simulated odds **{1/row['all_in']:.3f}×** after estimated fees"
+            f"Odds **{1/row['all_in']:.3f}×** after estimated fees"
         ),
-    ).set_footer(text="Experimental · Graded at the quoted ask · No orders placed")
+    ).set_footer(text="Graded at the quoted ask")
 
 
 class NFLAlerts(MoneylineAlerts):
     sport = "nfl"
-    label = "NFL paper"
+    label = "NFL"
     checks = (MINUTES,)
     read_signal = staticmethod(read_signal)
     quote = staticmethod(poly_quote)

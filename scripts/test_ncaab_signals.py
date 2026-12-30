@@ -1,4 +1,4 @@
-"""Men's college paper alerts and restricted strategy mentions, entirely offline."""
+"""Men's college alerts and restricted strategy mentions, entirely offline."""
 
 import datetime as dt
 import json
@@ -91,7 +91,7 @@ class Delivery(unittest.IsolatedAsyncioTestCase):
             kwargs["allowed_mentions"].to_dict(), {"users": [int(USER)], "parse": []}
         )
 
-    async def test_paper_retry_restart_and_silent_grade(self):
+    async def test_retry_restart_and_silent_grade(self):
         bot = Mock()
         channel = bot.get_channel.return_value
         channel.send = AsyncMock(return_value=Mock(id=1))
@@ -134,7 +134,7 @@ class Delivery(unittest.IsolatedAsyncioTestCase):
             read.assert_called_once()
             channel.send.assert_awaited_once()
             self.assert_ping(channel.send.await_args.kwargs)
-            self.assertIn("NCAAB paper", channel.send.await_args.kwargs["embed"].title)
+            self.assertIn("NCAAB ·", channel.send.await_args.kwargs["embed"].title)
             clock.time.return_value = GAME["start"] + 15000
             await fresh.tick(bot)
             reply.assert_awaited_once()

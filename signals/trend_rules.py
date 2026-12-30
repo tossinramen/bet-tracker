@@ -1,4 +1,4 @@
-﻿"""Original paper rules and additions from the Dec 2026 review."""
+﻿"""Original rules and additions from the Dec 2026 review."""
 
 from dataclasses import dataclass
 from math import nan
@@ -47,7 +47,7 @@ def nfl_player_votes(team, opp, division, spread):
 
 
 def nfl_review_votes(team, opp, week, spread=None):
-    """December paper additions, one moneyline rule and one spread rule."""
+    """December additions, one moneyline rule and one spread rule."""
     regular = team.regular and opp.regular
     if spread is None:
         return {

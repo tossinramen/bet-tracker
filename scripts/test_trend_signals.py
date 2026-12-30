@@ -1,4 +1,4 @@
-"""Paper trend decisions, source alignment, restart safety and grading."""
+"""Trend decisions, source alignment, restart safety and grading."""
 
 import datetime as dt
 import json

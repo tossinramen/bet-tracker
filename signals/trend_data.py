@@ -1,4 +1,4 @@
-"""Season-to-date inputs for the paper trends. No local research files required."""
+"""Season-to-date inputs for the trend picks. No local research files required."""
 
 import csv
 import datetime as dt

@@ -1,4 +1,4 @@
-﻿"""Offline checks for the paper rules that use players and NHL rest."""
+﻿"""Offline checks for the rules that use players and NHL rest."""
 
 import datetime as dt
 import gzip

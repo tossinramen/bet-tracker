@@ -70,7 +70,7 @@ class Agreement(unittest.IsolatedAsyncioTestCase):
             await self.both(flip)
             await self.both(flip)
             self.assertEqual(
-                self.titles(), ["3u · Sixers ML", "NBA ATS paper · Sixers +1 · 1u"]
+                self.titles(), ["3u · Sixers ML", "NBA ATS · Sixers +1 · 1u"]
             )
             text = "".join(c.kwargs["embed"].description for c in self.send.await_args_list)
             self.assertIn("raised from 2u to 3u", text)
@@ -111,7 +111,7 @@ class Agreement(unittest.IsolatedAsyncioTestCase):
         self.trades.side_effect = lambda g: trades()[:10]
         self.make()
         await self.both()
-        self.assertEqual(self.titles(), ["NBA ATS paper · Sixers +1 · 1u"])
+        self.assertEqual(self.titles(), ["NBA ATS · Sixers +1 · 1u"])
 
     async def test_unreadable_side_waits_then_posts_normal_size(self):
         self.read.return_value = None

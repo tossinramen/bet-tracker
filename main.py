@@ -266,7 +266,7 @@ NBA_TOP20_URL = os.getenv("NBA_TOP20_URL", "https://lolmodel.vercel.app/nba_top2
 NBA_TOP20_PASSWORD = os.getenv("NBA_SIMS_PASSWORD", "").strip()
 NBA_TOP20_FILE = os.path.join(DATA_DIR, "nba_top20_posts.json")
 NBA_TOP_SHOWN = 5                                  # picks posted; the rest of the list are replacements
-NBA_TOP20_REMOVE = {"out", "doubtful"}             # pulled from the list, next spare moves in
+NBA_TOP20_REMOVE = {"out", "doubtful", "suspended"}             # pulled from the list, next spare moves in
 NBA_TOP20_WARN = {"questionable", "day-to-day"}    # kept, flagged, alerted once per status
 NBA_FLOW_GUILD_ID = 1584884015004131411
 NBA_FLOW_CHANNEL_ID = 1584884015612043317
@@ -2364,7 +2364,7 @@ class MyBot(commands.Bot):
         if NFL_PAPER_CHANNEL_ID and not nfl_alert_loop.is_running(): nfl_alert_loop.start()
         if book_trends and not book_trend_loop.is_running(): book_trend_loop.start()
         if NCAAB_PAPER_CHANNEL_ID and not ncaab_alert_loop.is_running(): ncaab_alert_loop.start()
-        if ESPN_ENABLED and not nba_top20_loop.is_running(): nba_top20_loop.start()
+        if not nba_top20_loop.is_running(): nba_top20_loop.start()
         if not daily_record_loop.is_running(): daily_record_loop.start()
 
         seed_wallets = list(TRACKED_WALLETS) + GODMODE_WALLETS + [HADES_WALLET, PEDRO_WALLET]
@@ -6231,6 +6231,13 @@ def _save_top20_state(state: dict) -> None:
     os.replace(tmp, NBA_TOP20_FILE)
 
 
+def fetch_top20_games(day: datetime.date, now: datetime.datetime) -> list[dict]:
+    tracker = next((t for t in book_trends if t.league == "nba"), None)
+    if tracker is None:
+        raise RuntimeError("the NBA spread tracker is off, so there are no game times")
+    return tracker.results.games_on(day, now)
+
+
 def _top20_game_started(x: dict, games: list[dict], now) -> bool:
     """True once the pick's game has tipped off (matched on both teams' abbreviations)."""
     away, home = x["gid"].split("_")[1:3]
@@ -6248,7 +6255,7 @@ async def nba_top20_loop() -> None:
         loop = asyncio.get_running_loop()
         now = datetime.datetime.now(datetime.timezone.utc)
         day = now.astimezone(NBA_TZ).date()
-        games = await _cached_nba_games(day)
+        games = await loop.run_in_executor(None, fetch_top20_games, day, now)
         if not games:
             return
         first, last = games[0]["start"], max(g["start"] for g in games)
@@ -6288,11 +6295,7 @@ async def nba_top20_loop() -> None:
                 log.error("NBA Top 5 tracker post failed: %s", exc)
             return
 
-        injuries = await loop.run_in_executor(None, fetch_nba_injuries)
-        if len(injuries) < 15:
-            return
-        status = {_nba_norm(inj.get("athlete", {}).get("displayName", "")): str(inj.get("status") or "")
-                  for team in injuries.values() for inj in team}
+        status = (await loop.run_in_executor(None, fetch_prop_injuries, _nba_norm))["status"]
         alerts = []
         for x in _top20_active(st):
             if _top20_game_started(x, games, now):

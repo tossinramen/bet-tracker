@@ -120,6 +120,20 @@ class NBAResults:
             log.warning("Dropping NBA game without a score: %s", slug)
             del rows[slug]
 
+    def games_on(self, day, now):
+        with self.lock:
+            rows = [dict(r) for k, r in self.load().items() if k.endswith(day.isoformat())]
+        games = [
+            dict(
+                start=dt.datetime.fromtimestamp(r["start"], dt.timezone.utc),
+                away=dict(abbr=r["a"]),
+                home=dict(abbr=r["b"]),
+                state="pre" if r["start"] > now.timestamp() and not r["score"] else "in",
+            )
+            for r in rows
+        ]
+        return sorted(games, key=lambda g: g["start"])
+
     def record_line(self, slug, spreads):
         with self.lock:
             r = self.load().get(slug)

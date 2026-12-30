@@ -375,21 +375,8 @@ class NBAAlerts:
                     channel_id
                 )
                 msg = channel.get_partial_message(r["message_id"])
-                total = sum(
-                    a["profit"]
-                    for a in self.sent.values()
-                    if a.get("profit") is not None
-                    and a["kind"] == r["kind"]
-                    and (
-                        r["kind"] != "ML"
-                        or (a.get("rule") == ML_RULE) == (r.get("rule") == ML_RULE)
-                    )
-                )
-                group = r["kind"]
-                if group == "ML":
-                    group = "ML buy share" if r.get("rule") == ML_RULE else "ML legacy"
                 await msg.reply(
-                    f"**{r['label']}** · {r['profit']:+.2f}u at alert price · NBA {group} {total:+.2f}u",
+                    f"**{r['label']}** · {r['profit']:+.2f}u at alert price",
                     mention_author=False,
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
